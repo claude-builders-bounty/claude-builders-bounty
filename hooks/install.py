@@ -1,27 +1,39 @@
-"""Install the hook and register it without replacing unrelated settings."""
-import json
-from pathlib import Path
-import shlex
+#!/usr/bin/env python3
+"""
+Install script for the destructive command blocker hook.
+Run: python install.py
+"""
+
+import os
 import shutil
-import sys
+from pathlib import Path
 
 
-def install(root=None):
-    root = Path(root) if root is not None else Path.home() / '.claude'
-    target = root / 'hooks' / 'pre-tool-use.py'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).with_name('pre-tool-use.py')
-    if source.resolve() != target.resolve():
-        shutil.copyfile(source, target)
-    settings_path = root / 'settings.json'
-    settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    command = f'{shlex.quote(sys.executable)} {shlex.quote(str(target))}'
-    registration = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': command}]}
-    hooks = settings.setdefault('hooks', {}).setdefault('PreToolUse', [])
-    if registration not in hooks:
-        hooks.append(registration)
-    settings_path.write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+def main():
+    # Source and destination
+    src = Path(__file__).parent / 'pre-tool-use-destructive-blocker.py'
+    dst_dir = Path.home() / '.claude' / 'hooks'
+    dst = dst_dir / 'pre-tool-use.py'
+    
+    # Create hooks directory
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Copy the hook
+    shutil.copy2(src, dst)
+    
+    # Make executable
+    dst.chmod(0o755)
+    
+    print(f'✅ Installed hook to {dst}')
+    print(f'📝 Log file will be at {dst_dir / "blocked.log"}')
+    print()
+    print('To test, try running a blocked command in Claude Code:')
+    print('  rm -rf /tmp/test')
+    print('  git push --force')
+    print('  DROP TABLE users;')
+    print()
+    print('The hook will block it and show a message explaining why.')
 
 
 if __name__ == '__main__':
-    install()
+    main()
