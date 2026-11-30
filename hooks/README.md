@@ -1,32 +1,97 @@
-# Claude Code Destructive Bash Command Blocker Hook
+# Destructive Command Blocker Hook for Claude Code
 
-A lightweight, zero-dependency `pre-tool-use` hook for Claude Code that intercepts and blocks dangerous commands before execution.
+A `pre-tool-use` hook that intercepts dangerous bash commands before they execute.
 
-## 🛡️ Blocked Command Patterns
-- `rm -rf` / `rm -fr` (recursive force wipes)
-- `git push --force` / `git push -f`
-- `DROP TABLE`
-- `TRUNCATE`
-- `DELETE FROM` without a `WHERE` clause
+## What It Blocks
 
-Every blocked attempt is logged to `~/.claude/hooks/blocked.log` with timestamp, project path, and attempted command.
+| Pattern | Example | Reason |
+|---------|---------|--------|
+| `rm -rf` / `rm -fr` | `rm -rf /`, `rm -fr node_modules` | Recursive force delete — irreversible data loss |
+| `DROP TABLE` | `DROP TABLE users;` | Destroys database schema |
+| `git push --force` / `-f` | `git push origin main --force` | Rewrites history, can lose commits |
+| `git push --force-with-lease` | `git push --force-with-lease` | Still force pushes |
+| `TRUNCATE` | `TRUNCATE TABLE logs;` | Removes all rows instantly |
+| `DELETE FROM` without `WHERE` | `DELETE FROM users;` | Deletes entire table |
 
-## 🚀 Quickstart (Installation in 2 Commands)
+## Installation (2 Commands)
 
 ```bash
-git clone https://github.com/claude-builders-bounty/claude-builders-bounty.git
-python3 claude-builders-bounty/hooks/install.py
+# 1. Clone or download this repo
+git clone https://github.com/claude-builders-bounty/claude-builders-bounty
+
+# 2. Run the installer
+python hooks/install.py
 ```
 
-The installer copies the hook to `~/.claude/hooks/` and merges its Bash
-`PreToolUse` registration into `~/.claude/settings.json`, preserving other
-settings. Run it again safely without adding duplicate registrations.
-Before this PR is merged, clone its head branch instead of the default branch.
+Or manually:
 
-Claude Code sends `tool_input.command` and `cwd` in its JSON stdin payload.
-Blocked commands return exit code **2**, which prevents the tool call; normal
-commands return 0. See the [official hook reference](https://code.claude.com/docs/en/hooks).
-This pattern-based guard is not a complete shell or SQL parser and cannot
-guarantee detection of obfuscated or dynamically constructed commands.
+```bash
+mkdir -p ~/.claude/hooks
+cp hooks/pre-tool-use-destructive-blocker.py ~/.claude/hooks/pre-tool-use.py
+chmod +x ~/.claude/hooks/pre-tool-use.py
+```
 
-Tests: `python3 -m unittest discover -s hooks -p 'test_*.py'`.
+## How It Works
+
+1. Claude Code runs a Bash tool
+2. Hook receives the command via stdin (JSON)
+3. Hook checks command against blocked patterns
+4. If blocked:
+   - Logs to `~/.claude/hooks/blocked.log` (JSONL format)
+   - Returns `{"allow": false, "message": "..."}`
+   - Claude shows the message and does not execute
+5. If allowed: Returns `{"allow": true}`
+
+## Log Format
+
+`~/.claude/hooks/blocked.log` (JSON Lines):
+
+```json
+{"timestamp": "2026-11-30T10:15:30.123456", "command": "rm -rf /tmp/test", "project_path": "/home/user/my-project", "reason": "Recursive force delete (rm -rf)"}
+{"timestamp": "2026-11-30T10:16:00.789012", "command": "git push --force", "project_path": "/home/user/my-project", "reason": "Git force push (--force)"}
+```
+
+## Testing
+
+After installation, try these in Claude Code:
+
+```
+> rm -rf /tmp/test
+🚫 BLOCKED: Recursive force delete (rm -rf)
+
+Command: rm -rf /tmp/test
+
+This command was blocked because it matches a dangerous pattern...
+```
+
+```
+> git push --force
+🚫 BLOCKED: Git force push (--force)
+
+Command: git push --force
+
+This command was blocked because it matches a dangerous pattern...
+```
+
+## Customization
+
+Edit `pre-tool-use-destructive-blocker.py` to add/remove patterns:
+
+```python
+BLOCK_PATTERNS = [
+    # Add your own patterns
+    (r'your-regex-pattern', 'Human-readable reason'),
+    # ... existing patterns
+]
+```
+
+## Uninstall
+
+```bash
+rm ~/.claude/hooks/pre-tool-use.py
+rm ~/.claude/hooks/blocked.log  # optional
+```
+
+## License
+
+MIT
