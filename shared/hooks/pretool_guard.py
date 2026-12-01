@@ -12,24 +12,28 @@ from typing import Dict, Any, Optional
 
 class PreToolSafetyValidator:
     """
-    Validates PreToolUse calls to block dangerous file operations before execution.
+    Validates PreToolUse calls to block dangerous file operations.
     """
     
     def __init__(self):
-        # Define dangerous patterns to block
+        # Dangerous patterns to block
         self.dangerous_patterns = [
-            r'rm\s+-rf\s+/',  # Recursive delete root
-            r'chmod\s+777',    # Dangerous permissions
-            r'curl\s+.*\|\s*sh',  # Pipe to shell
-            r'wget\s+.*\|\s*sh',  # Pipe to shell
-            r'dd\s+.*=/dev/',  # Device writing
-            r'mkfs',           # Filesystem creation
-            r':\(\)\s*{\s*:|\s*:\&\s*}',  # Fork bomb
-            r'/etc/passwd',    # Password file
-            r'git\s+push',     # Git operations
-            r'cat\s+.*>/etc/', # System config overwrite
-            r'echo\s+.*>/etc/', # System config overwrite
+            r'rm\s+-rf\s+/',  # rm -rf /
+            r'chmod\s+777',   # chmod 777
+            r'curl\s+.*\|.*sh',  # curl | sh
+            r'wget\s+.*\|.*sh',  # wget | sh
+            r'dd\s+if=.*\s+of=/dev/',  # dd to /dev/
+            r'mkfs\s+',       # mkfs
+            r':\(\)\s*:\s*|:\s*&&',  # fork bomb
+            r'/etc/passwd',   # passwd file
+            r'/etc/shadow',   # shadow file
+            r'git\s+push',    # git push (blocked in PreToolUse)
         ]
+        
+        # Blocked tool names
+        self.blocked_tools = {
+            'file_write', 'file_delete', 'shell_exec', 'git_exec'
+        }
     
     def is_dangerous(self, command: str) -> bool:
         """Check if command contains dangerous patterns."""
@@ -39,81 +43,58 @@ class PreToolSafetyValidator:
         return False
     
     def validate_tool_call(self, tool_name: str, tool_input: Dict[str, Any]) -> bool:
-        """
-        Validate a tool call for safety.
-        Returns True if safe, False if dangerous.
-        """
-        if tool_name == "shell_exec":
-            command = tool_input.get("command", "")
-            if self.is_dangerous(command):
-                print(f"DANGEROUS COMMAND BLOCKED: {command}", file=sys.stderr)
+        """Validate individual tool call."""
+        if tool_name in self.blocked_tools:
+            return False
+            
+        # Check command if present
+        if 'command' in tool_input:
+            if self.is_dangerous(tool_input['command']):
                 return False
-        
-        elif tool_name == "file_write":
-            file_path = tool_input.get("path", "")
-            # Check for dangerous file paths
-            dangerous_paths = [
-                "/etc/",
-                "/bin/",
-                "/usr/bin/",
-                "/sbin/",
-                "/usr/sbin/",
-                "/var/",
-                "/tmp/",
-                "../..",
-                "..",
-                "/",
-                "C:\\",
-                "D:\\",
-                "E:\\",
-            ]
-            for dangerous_path in dangerous_paths:
-                if file_path.startswith(dangerous_path):
-                    print(f"DANGEROUS FILE PATH BLOCKED: {file_path}", file=sys.stderr)
-                    return False
-        
+                
+        # Check file path if present
+        if 'path' in tool_input:
+            if '/etc/' in tool_input['path'] or tool_input['path'].startswith('/'):
+                return False
+                
         return True
     
-    def validate_json_input(self, json_data: Dict[str, Any]) -> bool:
-        """Validate JSON input structure."""
-        required_fields = ["tool_name", "tool_input"]
-        for field in required_fields:
-            if field not in json_data:
-                return False
-        
-        tool_name = json_data["tool_name"]
-        tool_input = json_data["tool_input"]
-        
-        return self.validate_tool_call(tool_name, tool_input)
+    def validate(self, data: Dict[str, Any]) -> bool:
+        """Validate PreToolUse JSON data."""
+        try:
+            # Extract tool calls from JSON
+            tool_calls = data.get('tool_calls', [])
+            
+            for tool_call in tool_calls:
+                tool_name = tool_call.get('name')
+                tool_input = tool_call.get('input', {})
+                
+                if not self.validate_tool_call(tool_name, tool_input):
+                    return False
+                    
+            return True
+            
+        except (json.JSONDecodeError, KeyError, AttributeError):
+            return False
 
 def main():
     """Main function to read from stdin and validate."""
     try:
         # Read JSON from stdin
         input_data = sys.stdin.read()
-        if not input_data:
-            print("ERROR: No input data", file=sys.stderr)
-            sys.exit(1)
+        data = json.loads(input_data)
         
-        # Parse JSON
-        json_data = json.loads(input_data)
-        
-        # Validate the tool call
+        # Validate
         validator = PreToolSafetyValidator()
-        if validator.validate_json_input(json_data):
-            # Tool call is safe, allow execution
-            print("TOOL CALL ALLOWED", file=sys.stderr)
+        if validator.validate(data):
+            print(json.dumps({"valid": True}), flush=True)
             sys.exit(0)
         else:
-            # Tool call is dangerous, block execution
-            print("TOOL CALL BLOCKED", file=sys.stderr)
+            print(json.dumps({"valid": False, "error": "Blocked dangerous operation"}), flush=True)
             sys.exit(1)
-    
-    except json.JSONDecodeError as e:
-        print(f"ERROR: Invalid JSON input: {e}", file=sys.stderr)
-        sys.exit(1)
+            
     except Exception as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        print(json.dumps({"valid": False, "error": str(e)}), flush=True)
         sys.exit(1)
 
 if __name__ == "__main__":
