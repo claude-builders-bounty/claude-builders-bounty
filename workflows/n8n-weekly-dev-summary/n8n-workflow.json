@@ -1,0 +1,238 @@
+{
+  "name": "Weekly Dev Summary (GitHub + Claude)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            { "field": "cronExpression", "expression": "0 17 * * 5" }
+          ]
+        }
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Weekly Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compute the rolling 7-day window used by every GitHub query.\nconst now = new Date();\nconst since = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);\n\nreturn [{\n  json: {\n    since: since.toISOString(),\n    until: now.toISOString(),\n  },\n}];"
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Compute Week Range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.github.com/repos/' + $env.GITHUB_REPO + '/commits' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "since", "value": "={{ $('Compute Week Range').first().json.since }}" },
+            { "name": "until", "value": "={{ $('Compute Week Range').first().json.until }}" },
+            { "name": "per_page", "value": "100" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/vnd.github+json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+            { "name": "X-GitHub-Api-Version", "value": "2022-11-28" },
+            { "name": "User-Agent", "value": "n8n-weekly-dev-summary" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "GitHub - Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 140]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collapse the commits array (n8n emits one item per element)\n// into a single item so downstream nodes run exactly once.\nconst commits = $input.all().map((item) => item.json);\nreturn [{ json: { commits } }];"
+      },
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "Collect Commits",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 140]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.github.com/repos/' + $env.GITHUB_REPO + '/issues' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "state", "value": "closed" },
+            { "name": "since", "value": "={{ $('Compute Week Range').first().json.since }}" },
+            { "name": "per_page", "value": "100" },
+            { "name": "sort", "value": "updated" },
+            { "name": "direction", "value": "desc" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/vnd.github+json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+            { "name": "X-GitHub-Api-Version", "value": "2022-11-28" },
+            { "name": "User-Agent", "value": "n8n-weekly-dev-summary" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "GitHub - Closed Issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collapse the issues array (n8n emits one item per element)\n// into a single item so downstream nodes run exactly once.\nconst issues = $input.all().map((item) => item.json);\nreturn [{ json: { issues } }];"
+      },
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Collect Issues",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.github.com/repos/' + $env.GITHUB_REPO + '/pulls' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "state", "value": "closed" },
+            { "name": "sort", "value": "updated" },
+            { "name": "direction", "value": "desc" },
+            { "name": "per_page", "value": "100" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/vnd.github+json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.GITHUB_TOKEN }}" },
+            { "name": "X-GitHub-Api-Version", "value": "2022-11-28" },
+            { "name": "User-Agent", "value": "n8n-weekly-dev-summary" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0007-4000-8000-000000000007",
+      "name": "GitHub - Closed PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collapse the PRs array (n8n emits one item per element)\n// into a single item so downstream nodes run exactly once.\nconst pullRequests = $input.all().map((item) => item.json);\nreturn [{ json: { pullRequests } }];"
+      },
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Collect PRs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate the three collected GitHub responses into one compact\n// payload for Claude.\nconst { since, until } = $('Compute Week Range').first().json;\nconst repo = $env.GITHUB_REPO;\nconst sinceMs = new Date(since).getTime();\n\nconst commitsRaw = ($('Collect Commits').first().json.commits) || [];\nconst issuesRaw = ($('Collect Issues').first().json.issues) || [];\nconst prsRaw = ($('Collect PRs').first().json.pullRequests) || [];\n\nconst commits = commitsRaw.slice(0, 50).map((c) => ({\n  sha: c.sha ? c.sha.slice(0, 7) : null,\n  message: c.commit && c.commit.message ? c.commit.message.split('\\n')[0] : null,\n  author: c.commit && c.commit.author ? c.commit.author.name : null,\n  date: c.commit && c.commit.author ? c.commit.author.date : null,\n})).filter((c) => c.message);\n\n// The /issues endpoint also returns PRs — drop anything with `pull_request`.\nconst issues = issuesRaw\n  .filter((i) => !i.pull_request)\n  .filter((i) => !i.closed_at || new Date(i.closed_at).getTime() >= sinceMs)\n  .slice(0, 50)\n  .map((i) => ({\n    number: i.number,\n    title: i.title,\n    state_reason: i.state_reason || null,\n    closed_at: i.closed_at,\n    labels: Array.isArray(i.labels) ? i.labels.map((l) => (l.name ? l.name : l)) : [],\n  }));\n\n// Keep only PRs actually merged during the window.\nconst pullRequests = prsRaw\n  .filter((p) => p.merged_at && new Date(p.merged_at).getTime() >= sinceMs)\n  .slice(0, 50)\n  .map((p) => ({\n    number: p.number,\n    title: p.title,\n    merged_at: p.merged_at,\n    user: p.user && p.user.login ? p.user.login : null,\n    draft: p.draft === true,\n  }));\n\nconst summary = {\n  repo,\n  period: { since, until },\n  totals: {\n    commits: commits.length,\n    issues_closed: issues.length,\n    pull_requests_merged: pullRequests.length,\n  },\n  commits,\n  issues_closed: issues,\n  pull_requests_merged: pullRequests,\n};\n\nreturn [{ json: { claude_input: JSON.stringify(summary) } }];"
+      },
+      "id": "a1b2c3d4-0009-4000-8000-000000000009",
+      "name": "Build Claude Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'claude-sonnet-4-20250514',\n  max_tokens: 1500,\n  system: 'You are a concise engineering reporter. Write a weekly narrative summary of repository activity for a team standup. Structure: 1-2 sentence headline, then short sections for Commits, Issues closed, and PRs merged. Highlight notable work (bug fixes, features, releases) and call out any risks or gaps (e.g. issues closed without linked PRs). Use Markdown. Do not invent activity that is not in the data. Write the summary in ' + ($env.WEEKLY_SUMMARY_LANGUAGE || 'English') + '.',\n  messages: [{ role: 'user', content: 'Here is the raw activity data for the week as JSON:\\n\\n' + $json.claude_input }]\n}) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000010",
+      "name": "Claude - Generate Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1980, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  username: 'Weekly Dev Summary',\n  content: '**Weekly dev summary — ' + $env.GITHUB_REPO + '**\\n\\n' + ($json.content && $json.content[0] && $json.content[0].text ? $json.content[0].text : '_(Claude returned an empty summary)_')\n}) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0011-4000-8000-000000000011",
+      "name": "Discord - Deliver Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2200, 300]
+    }
+  ],
+  "connections": {
+    "Weekly Schedule": {
+      "main": [[{ "node": "Compute Week Range", "type": "main", "index": 0 }]]
+    },
+    "Compute Week Range": {
+      "main": [[{ "node": "GitHub - Commits", "type": "main", "index": 0 }]]
+    },
+    "GitHub - Commits": {
+      "main": [[{ "node": "Collect Commits", "type": "main", "index": 0 }]]
+    },
+    "Collect Commits": {
+      "main": [[{ "node": "GitHub - Closed Issues", "type": "main", "index": 0 }]]
+    },
+    "GitHub - Closed Issues": {
+      "main": [[{ "node": "Collect Issues", "type": "main", "index": 0 }]]
+    },
+    "Collect Issues": {
+      "main": [[{ "node": "GitHub - Closed PRs", "type": "main", "index": 0 }]]
+    },
+    "GitHub - Closed PRs": {
+      "main": [[{ "node": "Collect PRs", "type": "main", "index": 0 }]]
+    },
+    "Collect PRs": {
+      "main": [[{ "node": "Build Claude Payload", "type": "main", "index": 0 }]]
+    },
+    "Build Claude Payload": {
+      "main": [[{ "node": "Claude - Generate Summary", "type": "main", "index": 0 }]]
+    },
+    "Claude - Generate Summary": {
+      "main": [[{ "node": "Discord - Deliver Summary", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true
+  },
+  "staticData": null,
+  "pinData": {}
+}
