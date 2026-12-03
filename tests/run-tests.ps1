@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$hook = Join-Path $root 'block-destructive.ps1'
+$hook = Join-Path $root '.claude\hooks\block-destructive.ps1'
 $log = Join-Path $env:TEMP 'block-destructive-test.log'
 if (Test-Path $log) { Remove-Item $log -Force }
 
