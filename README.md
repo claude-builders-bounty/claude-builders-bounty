@@ -1,53 +1,43 @@
-# Claude Builders Bounty 🤖
+# claude-review
 
-> A community bounty board for Claude Code builders.
+Claude Code sub-agent / CLI that reviews a GitHub PR diff and posts a **structured Markdown** comment. Read-only; no PR mutation; no secrets read or echoed.
 
-Building with Claude Code? Have tasks to delegate?
-Want to get paid for contributing to AI projects?
-You're in the right place.
+## Output shape (always)
 
----
+```markdown
+### Summary
+2–3 sentences.
 
-## How it works
+### Identified risks
+- ...
 
-**To post a bounty**
-1. Open a GitHub issue with a clear description and acceptance criteria
-2. Comment `/opire create $XXX` in the issue to set the reward
-3. Share the link — contributors will find it
+### Improvement suggestions
+- ...
 
-**To claim a bounty**
-1. Browse the open issues below
-2. Comment `/opire try` in the issue you want to work on
-3. Submit a PR — payment is automatic on merge ✅
+### Confidence score: Low|Medium|High
+```
 
----
+## Setup (Claude Code)
 
-## Active Bounties
+1. Copy `scripts/claude-review/claude_review.py` and `bin/claude-review`, or add `bin/` to `PATH`.
+2. Requires `git`, `gh` (GitHub CLI, authenticated) for `--pr`; `gh auth login` once. `--diff` needs no network.
+3. Optional: a `claude` CLI on `PATH`. When present, the diff is sent to Claude for the review; when absent (or it fails), a deterministic structured review is emitted so output shape is stable.
 
-| # | Task | Amount | Status |
-|---|------|--------|--------|
-| [#1](../../issues/1) | SKILL: Generate a CHANGELOG from git history | $50 | 🟢 Open |
-| [#2](../../issues/2) | TEMPLATE: CLAUDE.md for a Next.js + SQLite project | $75 | 🟢 Open |
-| [#3](../../issues/3) | HOOK: Block destructive bash commands in Claude Code | $100 | 🟢 Open |
-| [#4](../../issues/4) | AGENT: PR reviewer with structured Markdown output | $150 | 🟢 Open |
-| [#5](../../issues/5) | WORKFLOW: n8n + Claude API — automated weekly dev summary | $200 | 🟢 Open |
+As a **Claude Code sub-agent**, register `bin/claude-review` as the tool command; Claude Code itself can also call `claude-review --pr <url>`.
 
----
+## Usage
 
-## Rules
+```bash
+claude-review --pr https://github.com/owner/repo/pull/123
+claude-review --diff changes.diff
+```
 
-- Tasks must be related to Claude Code or AI tooling
-- Every issue must have clear acceptance criteria before a bounty is activated
-- Payment is handled by [Opire](https://opire.dev) (Stripe)
-- Quality over speed — a solid PR beats a fast one
+- `--pr`: read-only `gh api repos/{owner}/{repo}/pulls/{n}` + `/files`; nothing is posted unless you pipe output.
+- `--diff`: review a local unified diff; no network.
+- Never prints tokens/secrets; it does not read or echo `GITHUB_TOKEN`.
 
----
+## GitHub Action
 
-## Community
+`.github/workflows/claude-review.yml` runs on PRs, invokes the CLI, and upserts a single review comment. It needs `gh` token `GITHUB_TOKEN` (repo-scoped, provided by Actions) and `permissions: pull-requests: write, contents: read`. If a `claude` CLI + `ANTHROPIC_API_KEY` are configured it uses Claude; otherwise deterministic output. **No payout/fund behavior.**
 
-- 🐦 X: [@ClaudeBounty](https://x.com/ClaudeBounty)
-- 📧 Contact: claudebounty@gmail.com
-
----
-
-*Started by the Claude builder community · March 2026 · MIT License*
+See `scripts/claude-review/claude_review.py`. Standard library only.
