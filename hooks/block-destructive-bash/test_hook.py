@@ -88,5 +88,38 @@ class TestHook(unittest.TestCase):
         self.assertIn("rm -rf", content)
 
 
+
+    def test_allows_force_with_lease(self):
+        d, _ = run_hook("Bash", "git push --force-with-lease origin main")
+        self.assertEqual(d, "allow")
+
+    def test_blocks_rm_recursive_long(self):
+        d, _ = run_hook("Bash", "rm --recursive --force /tmp/foo")
+        self.assertEqual(d, "deny")
+
+    def test_blocks_rm_r_f_separate(self):
+        d, _ = run_hook("Bash", "rm -r -f /tmp/foo")
+        self.assertEqual(d, "deny")
+
+    def test_blocks_wrapped_rm(self):
+        d, _ = run_hook("Bash", 'bash -c "rm -rf /tmp/foo"')
+        self.assertEqual(d, "deny")
+
+    def test_blocks_wrapped_drop(self):
+        d, _ = run_hook("Bash", "sh -c 'DROP TABLE users'")
+        self.assertEqual(d, "deny")
+
+    def test_blocks_delete_from_multi_statement_no_where(self):
+        d, _ = run_hook("Bash", "sqlite3 db 'DELETE FROM a; SELECT * FROM b WHERE x=1'")
+        self.assertEqual(d, "deny")
+
+    def test_allows_normal_git_push(self):
+        d, _ = run_hook("Bash", "git push origin main")
+        self.assertEqual(d, "allow")
+
+    def test_blocks_eval_rm(self):
+        d, _ = run_hook("Bash", 'eval "rm -rf /tmp/foo"')
+        self.assertEqual(d, "deny")
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,25 +18,51 @@ DANGEROUS_PATTERNS = [
     # SQL destructive statements
     (re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE), "DROP TABLE"),
     (re.compile(r"\bTRUNCATE\b", re.IGNORECASE), "TRUNCATE"),
-    (re.compile(r"\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)", re.IGNORECASE | re.DOTALL), "DELETE FROM without WHERE"),
-    # Force push
-    (re.compile(r"\bgit\s+push\b[^|;&]*--force\b", re.IGNORECASE), "git push --force"),
+    (re.compile(r"\bDELETE\s+FROM\b(?![^;]*\bWHERE\b)", re.IGNORECASE), "DELETE FROM without WHERE"),
+    # Force push (but allow the safer --force-with-lease)
+    (re.compile(r"\bgit\s+push\b[^|;&]*--force\b(?!-with-lease)", re.IGNORECASE), "git push --force"),
     (re.compile(r"\bgit\s+push\b[^|;&]*-f\b", re.IGNORECASE), "git push -f"),
 ]
 
 
+def _rm_segment(command):
+    """Extract the rm invocation segment, or None if rm is not a command."""
+    m = re.search(r"(^|[;&|\n])\s*(sudo\s+)?rm\b(.*)", command, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    return (m.group(2) or "") + "rm" + m.group(3)
+
+
+def _has_flag(segment, short, long_name):
+    low = segment.lower()
+    letter = short.lstrip("-").lower()
+    for m in re.finditer(r"(?:^|\s)(-[a-zA-Z]+)", segment):
+        group = m.group(1).lower().lstrip("-")
+        if letter in group:
+            return True
+    if " " + short.lower() + " " in (" " + low + " "):
+        return True
+    if long_name and re.search(r"(?:^|\s)" + re.escape(long_name) + r"(?:\s|$|=)", low):
+        return True
+    return False
+
+
 def is_destructive_rm(command):
-    """Detect rm with both recursive (-r/-R) and force (-f) flags."""
-    # rm must be an actual command, not an argument to echo/grep/etc.
-    if not re.search(r"(^|[;&|\n])\s*(sudo\s+)?rm\b", command, re.IGNORECASE):
-        return False
-    m = re.search(r"(^|[;&|\n])\s*((sudo\s+)?rm\b.*)", command, re.IGNORECASE)
-    segment = m.group(2) if m else command
-    if not re.search(r"\brm\b", segment, re.IGNORECASE):
-        return False
-    has_r = bool(re.search(r"(?:^|\s)-[a-zA-Z]*[rR]", segment)) or " -r " in (" " + segment.lower() + " ") or " -R " in (" " + segment + " ")
-    has_f = bool(re.search(r"(?:^|\s)-[a-zA-Z]*f", segment)) or " -f " in (" " + segment.lower() + " ")
-    return has_r and has_f
+    """Detect rm with both recursive and force (short or long options)."""
+    # Unwrap common wrappers (bash -c "...", sh -c '...', eval, sudo).
+    candidates = [command]
+    for wrapper in ("bash -c", "sh -c", "zsh -c", "eval"):
+        for m in re.finditer(r"" + re.escape(wrapper) + r"\s+[\"']([^\"']+)[\"']", command, re.IGNORECASE):
+            candidates.append(m.group(1))
+    for cand in candidates:
+        seg = _rm_segment(cand)
+        if seg is None:
+            continue
+        if _has_flag(seg, "-r", "--recursive") and _has_flag(seg, "-f", "--force"):
+            return True
+        if _has_flag(seg, "-R", "--recursive") and _has_flag(seg, "-f", "--force"):
+            return True
+    return False
 
 
 def allow():
@@ -90,14 +116,21 @@ def main():
         allow()
         return
 
-    if is_destructive_rm(command):
-        block("rm -rf (recursive force delete)", command)
-        return
+    # Build candidate command strings (unwrap common wrappers).
+    candidates = [command]
+    for wrapper in ("bash -c", "sh -c", "zsh -c", "eval"):
+        for m in re.finditer(re.escape(wrapper) + r"\s+[\"']([^\"']+)[\"']", command, re.IGNORECASE):
+            candidates.append(m.group(1))
 
-    for pattern, reason in DANGEROUS_PATTERNS:
-        if pattern.search(command):
-            block(reason, command)
+    for cand in candidates:
+        if is_destructive_rm(cand):
+            block("rm -rf (recursive force delete)", command)
             return
+    for cand in candidates:
+        for pattern, reason in DANGEROUS_PATTERNS:
+            if pattern.search(cand):
+                block(reason, command)
+                return
 
     allow()
 
