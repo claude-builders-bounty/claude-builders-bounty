@@ -10,9 +10,14 @@ import os
 import re
 import sys
 import urllib.request
+import urllib.error
 import json
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+class ReviewError(Exception):
+    pass
 
 
 def _request(url):
@@ -20,8 +25,13 @@ def _request(url):
     req.add_header("Accept", "application/vnd.github+json")
     if GITHUB_TOKEN:
         req.add_header("Authorization", f"token {GITHUB_TOKEN}")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise ReviewError(f"GitHub API error {e.code} for {url}: {e.reason}") from e
+    except urllib.error.URLError as e:
+        raise ReviewError(f"Network error for {url}: {e.reason}") from e
 
 
 def parse_pr_url(url):
@@ -33,7 +43,16 @@ def parse_pr_url(url):
 
 def fetch_pr(repo, number):
     pr = _request(f"https://api.github.com/repos/{repo}/pulls/{number}")
-    files = _request(f"https://api.github.com/repos/{repo}/pulls/{number}/files?per_page=100")
+    files = []
+    page = 1
+    while True:
+        batch = _request(f"https://api.github.com/repos/{repo}/pulls/{number}/files?per_page=100&page={page}")
+        if not isinstance(batch, list) or not batch:
+            break
+        files.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
     return pr, files
 
 
@@ -67,10 +86,10 @@ def analyze(pr, files):
         patch = f.get("patch") or ""
         if "TODO" in patch or "FIXME" in patch:
             risks.append(f"TODO/FIXME left in {f.get('filename')}.")
-        if "console.log" in patch or "print(" in patch:
-            risks.append(f"Debug print left in {f.get('filename')}.")
-        if "password" in patch.lower() or "secret" in patch.lower() or "api_key" in patch.lower():
-            risks.append(f"Possible secret/credential reference in {f.get('filename')}.")
+        if "console.log" in patch or "debugger;" in patch or "pdb.set_trace" in patch:
+            risks.append(f"Debug statement left in {f.get('filename')}.")
+        if "test" not in (f.get("filename") or "").lower() and re.search(r"(?i)(password|secret|api_key|token)\s*=\s*['\"]", patch):
+            risks.append(f"Possible hardcoded credential in {f.get('filename')}.")
 
     # Confidence
     if len(risks) >= 4:
@@ -131,8 +150,12 @@ def main():
     parser.add_argument("--out", default=None, help="output file (default stdout)")
     args = parser.parse_args()
 
-    repo, number = parse_pr_url(args.pr)
-    pr, files = fetch_pr(repo, number)
+    try:
+        repo, number = parse_pr_url(args.pr)
+        pr, files = fetch_pr(repo, number)
+    except (ValueError, ReviewError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     result = analyze(pr, files)
     text = render(result)
     if args.out:
