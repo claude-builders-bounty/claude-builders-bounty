@@ -17,14 +17,15 @@ else
   HEADER="## All history"
 fi
 
+SUBJECTS=""
 if [ -n "$RANGE" ]; then
-  mapfile -t SUBJECTS < <(git log "$RANGE" --pretty=format:'%s')
+  SUBJECTS="$(git log "$RANGE" --pretty=format:'%s')"
 else
-  mapfile -t SUBJECTS < <(git log --pretty=format:'%s')
+  SUBJECTS="$(git log --pretty=format:'%s')"
 fi
 
 ADDED=""; FIXED=""; CHANGED=""; REMOVED=""; OTHER=""
-for subject in "${SUBJECTS[@]}"; do
+while IFS= read -r subject; do
   subject="$(printf '%s' "$subject" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   [ -z "$subject" ] && continue
   lower="$(printf '%s' "$subject" | tr '[:upper:]' '[:lower:]')"
@@ -36,7 +37,7 @@ for subject in "${SUBJECTS[@]}"; do
     refactor*|change*|update*|improve*) CHANGED="${CHANGED}${line}"$'\n' ;;
     *) OTHER="${OTHER}${line}"$'\n' ;;
   esac
-done
+done <<< "$SUBJECTS"
 
 {
   echo "# Changelog"

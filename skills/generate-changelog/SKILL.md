@@ -37,3 +37,8 @@ bash changelog.sh [repo-dir] [output-file]
 1. Copy `changelog.sh` into your project (or keep it in this skill folder).
 2. `chmod +x changelog.sh`
 3. Run `bash changelog.sh` — it writes `CHANGELOG.md` in the repo root.
+
+## Testing
+
+Run `bash test_changelog.sh` (uses a temporary git repo with a tag).
+See `sample-output.md` for an example generated changelog.
