@@ -5,10 +5,10 @@ This workflow generates a weekly narrative summary for a GitHub repository with 
 ## Setup
 
 1. Import `weekly-github-claude-summary.workflow.json` into n8n.
-2. Set `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`, restart n8n, then set `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`, `ANTHROPIC_API_KEY`, `WEEKLY_SUMMARY_DISCORD_WEBHOOK_URL`, and optional `GITHUB_TOKEN` and `SUMMARY_LANGUAGE` (`EN` or `FR`).
-3. Open the workflow, confirm the Friday 5pm schedule, and activate it.
-4. Run the workflow manually once from the Schedule Trigger node.
-5. Confirm Discord receives the summary, then leave the workflow active for weekly runs.
+2. Before starting or restarting the dedicated n8n instance, set these variables in the environment of the n8n process: `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`, `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`, `ANTHROPIC_API_KEY`, `WEEKLY_SUMMARY_DISCORD_WEBHOOK_URL`, and optional `GITHUB_TOKEN` and `SUMMARY_LANGUAGE` (`EN` or `FR`).
+3. Confirm the workflow's Friday 5pm schedule and time zone. Keep the workflow inactive for the initial test.
+4. In the editor, select **Execute Workflow** to run it once manually.
+5. Confirm the execution succeeded and Discord received the summary, then publish the workflow to enable weekly runs.
 
 ## Configuration
 
