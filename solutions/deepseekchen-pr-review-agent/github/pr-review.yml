@@ -1,0 +1,48 @@
+name: pr-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Review the diff
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python pr_review.py \
+            --pr "${{ github.event.pull_request.html_url }}" \
+            --provider anthropic \
+            --model claude-sonnet-4-5 \
+            --format markdown \
+            --output review.md
+
+      - name: Post the comment
+        # Fork PRs get a read-only GITHUB_TOKEN, so `gh pr comment` would 403
+        # and fail the job. Post only when the PR head is in this repository;
+        # otherwise keep the review as a downloadable artifact.
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file review.md
+
+      - name: Keep the review for fork PRs
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review
+          path: review.md
