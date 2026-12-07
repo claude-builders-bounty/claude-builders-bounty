@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+"""
+claude-review — fetch a GitHub PR (or a local diff) and produce a
+structured Markdown review comment.
+
+The review contract (identical for every backend):
+
+    ## Summary of changes        2-3 sentences
+    ## Identified risks          bullet list
+    ## Improvement suggestions   bullet list
+    ## Confidence score: Low | Medium | High
+
+Backends, resolved in this order with --backend auto (override anytime):
+
+    claude      headless Claude Code via the `claude` CLI   [command -v claude]
+    anthropic   Anthropic Messages API over curl            [ANTHROPIC_API_KEY]
+    openai      any OpenAI-compatible /chat/completions     [OPENAI_API_KEY]
+    heuristic   deterministic diff analysis, no network     [always available]
+
+The review instructions live in agents/pr-reviewer.md — a Claude Code
+sub-agent definition (.claude/agents format). The CLI reads that file and
+sends its system prompt with every LLM request, so the sub-agent and the
+CLI can never drift apart.
+
+Usage:
+  claude-review --pr https://github.com/owner/repo/pull/123
+  claude-review --pr owner/repo#123
+  claude-review --pr 123 --repo owner/repo
+  claude-review --diff-file changes.diff --title "My change"
+  cat changes.diff | claude-review --diff-file - --title "My change"
+
+Options:
+  --pr REF              PR URL, owner/repo#N, or bare N (with --repo)
+  --repo OWNER/REPO     repo to use when --pr is a bare number
+  --diff-file PATH      unified diff to review instead of fetching (- = stdin)
+  --context-file PATH   saved PR-context JSON (see --save-context)
+  --save-context PATH   write the fetched PR context as JSON
+  --title / --body      title/description for local diffs
+  --backend NAME        auto | claude | anthropic | openai | heuristic
+  --model NAME          model override (CLAUDE_REVIEW_MODEL also works)
+  --max-diff-lines N    truncate the diff for the prompt (default 4000, 0 = off)
+  --max-tokens N        LLM max output tokens (default 8192)
+  --timeout SECONDS     per-request timeout (default 300)
+  --output FILE         write the review to FILE (default: stdout)
+  --post                post the review as a PR comment (idempotent update)
+  --print-prompt        print the assembled prompt (system + user) and exit
+  --print-pr            print the parsed --pr reference as JSON and exit
+  --agent-file PATH     sub-agent markdown (default: agents/pr-reviewer.md
+                        next to this script, or ./.claude/agents/pr-reviewer.md)
+  --token TOKEN         GitHub token (default $GITHUB_TOKEN / $GH_TOKEN / gh auth token)
+  --api-url URL         GitHub API root (default https://api.github.com, or $GITHUB_API_URL)
+  --no-gh               never use the `gh` CLI for fetching, even if present
+  --version             show version
+  -h, --help            show this help
+
+Environment:
+  ANTHROPIC_API_KEY     enables the anthropic backend
+  OPENAI_API_KEY        enables the openai backend (OPENAI_BASE_URL /
+                        OPENAI_API_BASE to point at a self-hosted server,
+                        OPENAI_MODEL to choose the model)
+  CLAUDE_REVIEW_MODEL   default model override for any backend
+  GITHUB_TOKEN/GH_TOKEN GitHub token for fetching and --post
+  GITHUB_API_URL        GitHub API root (GitHub Enterprise)
+
+Exit codes: 0 ok · 1 runtime error (fetch, backend, or validation) ·
+            2 bad usage.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "1.0.0"
+MARKER = "<!-- claude-review -->"
+DEFAULT_MAX_DIFF_LINES = 4000
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_TIMEOUT = 300
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+TASK_CONTRACT = """\
+## Your task
+
+Review the pull request above and return ONLY the review comment — no
+preamble, no sign-off, no extra sections — as Markdown with exactly these
+four second-level headings, in this order:
+
+  ## Summary of changes        (2-3 sentences: what the PR does and why)
+  ## Identified risks          (bullet list: concrete failure modes)
+  ## Improvement suggestions   (bullet list, most valuable first)
+  ## Confidence score: Low | Medium | High   (pick one, keep it in the heading)"""
+
+# (heading, regex) — the validation contract, mirrored from agents/pr-reviewer.md
+SECTION_RES = [
+    ("Summary of changes", re.compile(r"^##\s*Summary of changes\b", re.M | re.I)),
+    ("Identified risks", re.compile(r"^##\s*Identified risks\b", re.M | re.I)),
+    ("Improvement suggestions", re.compile(r"^##\s*Improvement suggestions\b", re.M | re.I)),
+    ("Confidence score", re.compile(
+        r"^##\s*Confidence score:\s*(Low|Medium|High)\b", re.M | re.I)),
+]
+
+
+class ReviewError(Exception):
+    pass
+
+
+def info(msg):
+    print("claude-review: %s" % msg, file=sys.stderr)
+
+
+# ------------------------------------------------------------------ HTTP ---
+
+def http(method, url, headers=None, data=None, timeout=DEFAULT_TIMEOUT):
+    """Run curl; return (status_code, body_text)."""
+    body_file = tempfile.NamedTemporaryFile(
+        prefix="claude-review-", suffix=".body", delete=False)
+    body_file.close()
+    try:
+        cmd = ["curl", "-sS", "--max-time", str(int(timeout)),
+               "-o", body_file.name, "-w", "%{http_code}",
+               "-X", method]
+        for k, v in (headers or {}).items():
+            cmd += ["-H", "%s: %s" % (k, v)]
+        if data is not None:
+            cmd += ["-H", "Content-Type: application/json",
+                    "--data-binary", json.dumps(data)]
+        cmd.append(url)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout + 30)
+        except subprocess.TimeoutExpired:
+            raise ReviewError("curl timed out after %ss (%s)" % (timeout, url))
+        if proc.returncode != 0:
+            raise ReviewError("curl failed (%s): %s"
+                              % (url, proc.stderr.strip()[:300]))
+        with open(body_file.name, "r", encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+        try:
+            status = int((proc.stdout or "0").strip())
+        except ValueError:
+            status = 0
+        return status, body
+    finally:
+        try:
+            os.unlink(body_file.name)
+        except OSError:
+            pass
+
+
+def gh_api(method, url, token, timeout, api_root, accept="application/vnd.github+json", data=None):
+    headers = {"Accept": accept, "User-Agent": "claude-review/%s" % VERSION}
+    if token:
+        headers["Authorization"] = "Bearer %s" % token
+    return http(method, url, headers=headers, data=data, timeout=timeout)
+
+
+# ----------------------------------------------------------------- agent ---
+
+def find_agent(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("CLAUDE_REVIEW_AGENT"):
+        candidates.append(os.environ["CLAUDE_REVIEW_AGENT"])
+    candidates.append(os.path.join(os.getcwd(), ".claude", "agents", "pr-reviewer.md"))
+    candidates.append(os.path.join(SCRIPT_DIR, "agents", "pr-reviewer.md"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    raise ReviewError(
+        "agent definition not found (looked for: %s) — pass --agent-file "
+        "or restore agents/pr-reviewer.md next to the claude-review script"
+        % ", ".join(c for c in candidates if c))
+
+
+def load_agent(path):
+    """Parse .claude/agents frontmatter; return (meta_dict, system_prompt_body)."""
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)\Z", text, re.S)
+    if not m:
+        raise ReviewError("%s: missing YAML frontmatter (--- ... ---)" % path)
+    meta = {}
+    for line in m.group(1).splitlines():
+        km = re.match(r"^([A-Za-z_-]+):\s*(.*)$", line)
+        if km:
+            meta[km.group(1).strip().lower()] = km.group(2).strip().strip("\"'")
+    body = m.group(2).strip()
+    if not body:
+        raise ReviewError("%s: frontmatter parsed but system-prompt body is empty" % path)
+    if not meta.get("name"):
+        raise ReviewError("%s: frontmatter has no name:" % path)
+    return meta, body
+
+
+# ------------------------------------------------------------- PR refs -----
+
+def parse_pr_ref(ref, repo_opt=None):
+    """Return (owner, repo, number) from a URL, owner/repo#N, or bare N."""
+    ref = (ref or "").strip()
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com[:/]([^/]+)/([^/]+)/pull/(\d+)", ref)
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = re.match(r"^([^/\s]+)/([^#\s]+)#(\d+)$", ref)
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = re.match(r"^(\d+)$", ref)
+    if m:
+        if not repo_opt or "/" not in repo_opt:
+            raise ReviewError("--pr %s is a bare number; add --repo owner/repo" % ref)
+        owner, repo = repo_opt.split("/", 1)
+        return owner, repo, int(m.group(1))
+    raise ReviewError("cannot parse PR reference: %r "
+                      "(want https://github.com/o/r/pull/N, o/r#N, or N + --repo)" % ref)
+
+
+# ------------------------------------------------------------ fetching -----
+
+def github_token(explicit=None):
+    if explicit:
+        return explicit
+    for var in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(var):
+            return os.environ[var]
+    if shutil.which("gh"):
+        try:
+            proc = subprocess.run(["gh", "auth", "token"],
+                                  capture_output=True, text=True, timeout=15)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def fetch_pr_api(owner, repo, num, token, timeout, api_root):
+    base = "%s/repos/%s/%s" % (api_root, owner, repo)
+    status, body = gh_api("GET", "%s/pulls/%d" % (base, num), token, timeout, api_root)
+    if status != 200:
+        raise ReviewError("GitHub API returned %d for %s/pulls/%d: %s"
+                          % (status, base, num, body.strip()[:200]))
+    pr = json.loads(body)
+    status, diff = gh_api("GET", "%s/pulls/%d" % (base, num), token, timeout,
+                          api_root, accept="application/vnd.github.diff")
+    if status != 200:
+        raise ReviewError("GitHub API returned %d for the diff of %s" % (status, base))
+    files = []
+    status, fbody = gh_api("GET", "%s/pulls/%d/files?per_page=100" % (base, num),
+                           token, timeout, api_root)
+    if status == 200:
+        try:
+            for f in json.loads(fbody):
+                files.append({"path": f.get("filename"),
+                              "status": f.get("status"),
+                              "additions": f.get("additions", 0),
+                              "deletions": f.get("deletions", 0)})
+        except ValueError:
+            pass
+    return {
+        "owner": owner, "repo": repo, "number": num,
+        "title": pr.get("title") or "(untitled)",
+        "body": pr.get("body") or "",
+        "author": (pr.get("user") or {}).get("login"),
+        "base": (pr.get("base") or {}).get("label"),
+        "head": (pr.get("head") or {}).get("label"),
+        "additions": pr.get("additions"), "deletions": pr.get("deletions"),
+        "changed_files": pr.get("changed_files"),
+        "url": pr.get("html_url"), "draft": bool(pr.get("draft")),
+        "diff": diff, "files": files, "diff_truncated": False,
+        "source": "github-api",
+    }
+
+
+def fetch_pr_gh(owner, repo, num, timeout):
+    """Fetch via the gh CLI porcelain (uses gh's own auth)."""
+    gh = shutil.which("gh")
+    repo_slug = "%s/%s" % (owner, repo)
+    proc = subprocess.run(
+        [gh, "pr", "view", str(num), "--repo", repo_slug,
+         "--json", "title,body,author,baseRefName,headRefName,"
+                   "additions,deletions,changedFiles,url"],
+        capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise ReviewError("gh pr view failed: %s" % proc.stderr.strip()[:300])
+    meta = json.loads(proc.stdout)
+    proc = subprocess.run([gh, "pr", "diff", str(num), "--repo", repo_slug],
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise ReviewError("gh pr diff failed: %s" % proc.stderr.strip()[:300])
+    diff_text = proc.stdout
+    files = []
+    try:
+        proc = subprocess.run(
+            [gh, "api", "repos/%s/pulls/%d/files" % (repo_slug, num),
+             "--paginate", "--jq", ".[] | {filename, status, additions, deletions}"],
+            capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    j = json.loads(line)
+                    files.append({"path": j.get("filename"),
+                                  "status": j.get("status"),
+                                  "additions": j.get("additions", 0),
+                                  "deletions": j.get("deletions", 0)})
+                except ValueError:
+                    pass
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    author = meta.get("author")
+    if isinstance(author, dict):
+        author = author.get("login")
+    return {
+        "owner": owner, "repo": repo, "number": num,
+        "title": meta.get("title") or "(untitled)",
+        "body": meta.get("body") or "",
+        "author": author,
+        "base": meta.get("baseRefName"), "head": meta.get("headRefName"),
+        "additions": meta.get("additions"), "deletions": meta.get("deletions"),
+        "changed_files": meta.get("changedFiles"),
+        "url": meta.get("url"), "draft": False,
+        "diff": diff_text, "files": files,
+        "diff_truncated": False, "source": "gh",
+    }
+
+
+def fetch_context(args, owner, repo, num):
+    use_gh = shutil.which("gh") and not args.no_gh
+    if use_gh:
+        info("fetching %s/%s#%d via gh ..." % (owner, repo, num))
+        ctx = fetch_pr_gh(owner, repo, num, args.timeout)
+    else:
+        token = github_token(args.token)
+        info("fetching %s/%s#%d via %s%s ..."
+             % (owner, repo, num, args.api_url,
+                "" if token else " (unauthenticated)"))
+        ctx = fetch_pr_api(owner, repo, num, token, args.timeout, args.api_url)
+    return ctx
+
+
+def local_context(args):
+    if args.diff_file == "-":
+        diff = sys.stdin.read()
+    else:
+        with open(args.diff_file, "r", encoding="utf-8", errors="replace") as fh:
+            diff = fh.read()
+    return {
+        "owner": None, "repo": None, "number": None,
+        "title": args.title or "(untitled local diff)",
+        "body": args.body or "",
+        "author": None, "base": None, "head": None,
+        "additions": None, "deletions": None, "changed_files": None,
+        "url": None, "draft": False,
+        "diff": diff, "files": [], "diff_truncated": False,
+        "source": "local",
+    }
+
+
+# ------------------------------------------------------- diff utilities ----
+
+def truncate_diff(diff, max_lines):
+    lines = diff.splitlines()
+    if max_lines and len(lines) > max_lines:
+        note = ("\n[... diff truncated for review: showing the first %d "
+                "of %d lines ...]" % (max_lines, len(lines)))
+        return "\n".join(lines[:max_lines]) + "\n" + note, True
+    return diff, False
+
+
+def parse_diff(diff_text):
+    """Parse a unified diff into per-file records with added-line numbers."""
+    files = []
+    cur = None
+    new_ln = 0
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.search(r" b/(.+)$", line)
+            path = m.group(1) if m else line.split(" ")[-1]
+            cur = {"path": path, "status": "modified",
+                   "added": [], "deleted": [], "add": 0, "del": 0,
+                   "binary": False}
+            files.append(cur)
+        elif cur is None:
+            continue
+        elif line.startswith("new file mode"):
+            cur["status"] = "added"
+        elif line.startswith("deleted file mode"):
+            cur["status"] = "removed"
+        elif line.startswith("rename from") or line.startswith("rename to"):
+            cur["status"] = "renamed"
+        elif line.startswith("Binary files"):
+            cur["binary"] = True
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            new_ln = int(m.group(1)) - 1 if m else 0
+        elif line.startswith("+++") or line.startswith("---"):
+            pass  # file headers
+        elif line.startswith("+"):
+            new_ln += 1
+            cur["added"].append((new_ln, line[1:]))
+            cur["add"] += 1
+        elif line.startswith("-"):
+            cur["deleted"].append(line[1:])
+            cur["del"] += 1
+    return files
+
+
+# ---------------------------------------------------------- heuristic ------
+
+TEST_DIR_NAMES = {"test", "tests", "spec", "specs", "__tests__"}
+CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java",
+             ".rb", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php",
+             ".swift", ".kt", ".kts", ".scala", ".sh", ".bash", ".sql",
+             ".vue", ".svelte", ".m", ".mm", ".r", ".jl", ".ex", ".exs"}
+DOC_EXTS = {".md", ".rst", ".adoc", ".txt"}
+DEP_FILES = {"package.json", "pyproject.toml", "setup.py", "setup.cfg",
+             "Pipfile", "go.mod", "Cargo.toml", "Gemfile", "composer.json",
+             "build.gradle", "pom.xml", "build.gradle.kts"}
+LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+              "poetry.lock", "go.sum", "Cargo.lock", "Gemfile.lock",
+              "uv.lock", "pipfile.lock"}
+CI_FILES = {".gitlab-ci.yml", "Jenkinsfile", ".travis.yml"}
+TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
+DEBUG_RE = re.compile(r"\b(print\(|console\.log\(|breakpoint\(\)|"
+                      r"pdb\.set_trace\(|var_dump\(|fmt\.Print|debugger\b)")
+SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|secret|token|passw(?:or)?d|credential)\b"
+    r"\s*[:=]\s*[\"'][^\"']{6,}[\"']")
+GHP_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b")
+
+
+def is_test_path(path):
+    parts = path.lower().split("/")
+    if any(p in TEST_DIR_NAMES for p in parts):
+        return True
+    base = parts[-1]
+    return bool(re.search(r"(^test[-_.]|[_.]test\.|[_.]spec\.|_test$|_spec$)", base))
+
+
+def categorize(path):
+    pl = path.lower()
+    base = pl.rsplit("/", 1)[-1]
+    if is_test_path(path):
+        return "tests"
+    if base in DEP_FILES or base in LOCK_FILES or base.startswith("requirements"):
+        return "dependencies"
+    if (pl.startswith(".github/workflows/") or pl.startswith(".circleci/")
+            or base in CI_FILES):
+        return "CI"
+    if base in DOC_EXTS or pl.endswith(".md") or "/docs/" in pl or pl.startswith("docs/"):
+        return "documentation"
+    ext = os.path.splitext(base)[1]
+    if ext in CODE_EXTS:
+        return "source"
+    return "config/other"
+
+
+AREA_NAMES = {"source": "source code", "tests": "tests",
+              "documentation": "documentation", "CI": "CI configuration",
+              "dependencies": "dependencies",
+              "config/other": "config/other files"}
+
+
+def first_sentence(text, limit=200):
+    t = " ".join((text or "").split())
+    if not t:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+", t)
+    s = parts[0] if parts else t
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
+def heuristic_review(ctx):
+    """Deterministic, evidence-based review — the always-available backend."""
+    diff = ctx.get("diff") or ""
+    files = parse_diff(diff)
+    truncated = bool(ctx.get("diff_truncated"))
+    if ctx.get("owner"):
+        repo_label = "%s/%s#%s" % (ctx["owner"], ctx["repo"], ctx["number"])
+    else:
+        repo_label = "this change"
+
+    if not files or not diff.strip():
+        return ("## Summary of changes\n\n"
+                "The diff contains no changes to review, so %s has nothing "
+                "to analyze.\n\n"
+                "## Identified risks\n\n"
+                "- Empty diff — verify the PR actually carries commits (a "
+                "branch with no changes produces an empty diff).\n\n"
+                "## Improvement suggestions\n\n"
+                "- Re-run the review once the branch has commits.\n\n"
+                "## Confidence score: High\n" % repo_label)
+
+    # --- stats
+    nf = len(files)
+    adds = sum(f["add"] for f in files)
+    dels = sum(f["del"] for f in files)
+    total = adds + dels
+    if ctx.get("changed_files") is not None:
+        nf_s = ctx["changed_files"]
+        adds_s = ctx.get("additions") or 0
+        dels_s = ctx.get("deletions") or 0
+    else:
+        nf_s, adds_s, dels_s = nf, adds, dels
+
+    cats = {}
+    cat_of = {}
+    for f in files:
+        c = categorize(f["path"])
+        cat_of[f["path"]] = c
+        cats[c] = cats.get(c, 0) + 1
+    src_files = [f for f in files if cat_of[f["path"]] == "source"]
+    test_files = [f for f in files if cat_of[f["path"]] == "tests"]
+    top = max(files, key=lambda f: f["add"] + f["del"])
+    if top["add"] + top["del"] == 0:
+        top = None
+
+    # --- summary (2-3 sentences)
+    plural = "s" if nf_s != 1 else ""
+    s1 = ("This pull request changes %d file%s in %s, adding %d and "
+          "removing %d line%s" % (nf_s, plural, repo_label, adds_s, dels_s,
+                                  "" if (dels_s == 1) else "s"))
+    if top is not None and not truncated:
+        s1 += ", with the largest edit in `%s`." % top["path"]
+    else:
+        s1 += "."
+    area_phrase = ", ".join(
+        "%s (%d file%s)" % (AREA_NAMES.get(c, c), n, "" if n == 1 else "s")
+        for c, n in sorted(cats.items(), key=lambda kv: (-kv[1], kv[0])))
+    s2 = "The change touches %s." % area_phrase
+    body_snip = first_sentence(ctx.get("body"))
+    if body_snip:
+        s3 = "The PR description states: “%s”" % body_snip
+    else:
+        s3 = ("No PR description was provided, so this review is based on "
+              "the diff alone.")
+    summary = " ".join(x for x in (s1, s2, s3) if x)
+
+    # --- risks (evidence-based)
+    risks = []
+    if truncated:
+        risks.append("The diff was truncated for review — changes after the "
+                     "cut were not analyzed.")
+    if nf > 10 or total > 500:
+        risks.append("Large change surface (%d files, %d changed lines): "
+                     "harder to review, revert, and bisect as a unit."
+                     % (nf, total))
+    if src_files and not test_files:
+        risks.append("Source files changed with no test files touched — "
+                     "regressions in the new behavior may slip through.")
+    todos = [(f["path"], ln) for f in files
+             for (ln, t) in f["added"] if TODO_RE.search(t)]
+    if todos:
+        risks.append("%d new TODO/FIXME/XXX/HACK marker%s introduced "
+                     "(e.g. `%s:%d`)."
+                     % (len(todos), "" if len(todos) == 1 else "s",
+                        todos[0][0], todos[0][1]))
+    dbg = sum(1 for f in files for (_l, t) in f["added"] if DEBUG_RE.search(t))
+    if dbg:
+        risks.append("%d debug statement%s added (print/console.log/"
+                     "breakpoint) — remove them or gate them behind a "
+                     "verbose flag." % (dbg, "" if dbg == 1 else "s"))
+    sec = None
+    for f in files:
+        for (ln, t) in f["added"]:
+            if SECRET_RE.search(t) or GHP_RE.search(t):
+                sec = (f["path"], ln)
+                break
+        if sec:
+            break
+    if sec:
+        risks.append("Possible hard-coded credential in `%s:%d` — verify it "
+                     "is a placeholder, not a real secret." % sec)
+    dep_files = [f["path"] for f in files
+                 if cat_of[f["path"]] == "dependencies"]
+    if dep_files:
+        risks.append("Dependency manifest%s changed (%s): audit versions, "
+                     "licenses, and breaking changes."
+                     % ("" if len(dep_files) == 1 else "s",
+                        ", ".join("`%s`" % p for p in dep_files[:3])))
+    if dels > 100:
+        risks.append("Removes %d lines — confirm nothing outside this diff "
+                     "depended on the removed code." % dels)
+    removed = [f["path"] for f in files if f["status"] == "removed"]
+    if removed:
+        risks.append("%d file%s deleted (%s) — check for dangling imports "
+                     "or references."
+                     % (len(removed), "" if len(removed) == 1 else "s",
+                        ", ".join("`%s`" % p for p in removed[:3])))
+    ci_changed = any(cat_of[f["path"]] == "CI" for f in files)
+    if ci_changed:
+        risks.append("CI configuration changed — a green run on this PR may "
+                     "not exercise the new pipeline against the base branch.")
+    if any(f["binary"] for f in files):
+        risks.append("Binary file%s changed — content cannot be reviewed "
+                     "from the diff." % ("" if sum(1 for f in files if f["binary"]) == 1 else "s"))
+
+    # --- suggestions (mirror the risks, most valuable first)
+    sugg = []
+    if src_files and not test_files:
+        paths = ", ".join("`%s`" % f["path"] for f in src_files[:3])
+        sugg.append("Add tests covering the changed behavior in %s%s."
+                    % (paths, "…" if len(src_files) > 3 else ""))
+    if todos:
+        sugg.append("Resolve the new TODO/FIXME markers, or file issues for "
+                    "them, before merge.")
+    if dbg:
+        sugg.append("Remove the added debug statements (or move them behind "
+                    "a verbose/debug flag).")
+    if sec:
+        sugg.append("Move the credential to an environment variable or "
+                    "secret store; rotate it if it was real.")
+    if dep_files:
+        sugg.append("Record the dependency changes and their justification "
+                    "in the PR description.")
+    if nf > 10 or total > 500:
+        sugg.append("Consider splitting into 2-3 smaller PRs (for example: "
+                    "schema first, then logic, then interface).")
+    if removed:
+        sugg.append("Grep the codebase for references to the deleted "
+                    "file%s: %s."
+                    % ("" if len(removed) == 1 else "s",
+                       ", ".join("`%s`" % p for p in removed[:3])))
+    if not (ctx.get("body") or "").strip():
+        sugg.append("Add a PR description stating the motivation, the "
+                    "approach, and how it was tested.")
+    if ci_changed:
+        sugg.append("Run the changed workflow against the base branch to "
+                    "confirm it passes without this PR's changes.")
+    if not sugg:
+        sugg.append("No structural improvements required by the diff "
+                    "signals above.")
+
+    # --- confidence (deterministic rubric, documented in the README)
+    n_risks = len(risks)
+    if not risks:
+        risks.append("No strong risk signals: the diff is small, "
+                     "self-contained, and ships with tests.")
+    if (not truncated and nf <= 5 and total <= 200 and test_files
+            and n_risks == 0):
+        conf = "High"
+    elif not truncated and nf <= 15 and total <= 800 and n_risks <= 3:
+        conf = "Medium"
+    else:
+        conf = "Low"
+
+    out = ["## Summary of changes", "", summary, "",
+           "## Identified risks", ""]
+    out += ["- %s" % r for r in risks]
+    out += ["", "## Improvement suggestions", ""]
+    out += ["- %s" % s for s in sugg]
+    out += ["", "## Confidence score: %s" % conf, ""]
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------- prompt ------
+
+def build_prompt(ctx, max_files=60, max_body=1500):
+    lines = ["# Pull request under review", ""]
+    if ctx.get("url"):
+        lines.append("- URL: %s" % ctx["url"])
+    if ctx.get("owner"):
+        lines.append("- Repository: %s/%s" % (ctx["owner"], ctx["repo"]))
+    num = ctx.get("number")
+    lines.append("- PR: #%s — %s%s" % (num if num else "?",
+                                       ctx.get("title") or "(untitled)",
+                                       " [draft]" if ctx.get("draft") else ""))
+    if ctx.get("author"):
+        lines.append("- Author: %s" % ctx["author"])
+    if ctx.get("base") or ctx.get("head"):
+        lines.append("- Merge: %s <- %s" % (ctx.get("base") or "?",
+                                            ctx.get("head") or "?"))
+    nf = ctx.get("changed_files")
+    if nf is None:
+        nf = len(parse_diff(ctx.get("diff") or ""))
+    lines.append("- Size: %s files changed, +%s / -%s"
+                 % (nf if nf is not None else "?",
+                    ctx.get("additions") if ctx.get("additions") is not None
+                    else "?",
+                    ctx.get("deletions") if ctx.get("deletions") is not None
+                    else "?"))
+    if ctx.get("diff_truncated"):
+        lines.append("- NOTE: the diff below was truncated; large PRs may "
+                     "have unreviewed files.")
+
+    body = (ctx.get("body") or "").strip()
+    lines += ["", "## PR description", ""]
+    if body:
+        if len(body) > max_body:
+            body = body[:max_body] + " [… truncated]"
+        lines.append(body)
+    else:
+        lines.append("(no description provided)")
+
+    files = ctx.get("files") or []
+    if not files:
+        files = [{"path": f["path"], "status": f["status"],
+                  "additions": f["add"], "deletions": f["del"]}
+                 for f in parse_diff(ctx.get("diff") or "")]
+    lines += ["", "## Files changed", ""]
+    if files:
+        for f in files[:max_files]:
+            lines.append("- %s `%s` (+%s/-%s)"
+                         % (f.get("status") or "?", f.get("path"),
+                            f.get("additions", 0), f.get("deletions", 0)))
+        if len(files) > max_files:
+            lines.append("- … and %d more files" % (len(files) - max_files))
+    else:
+        lines.append("(no file list available)")
+
+    lines += ["", "## Diff", "", "```diff",
+              (ctx.get("diff") or "(empty diff)").rstrip("\n"), "```", ""]
+    lines.append(TASK_CONTRACT)
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------- backends ----
+
+def resolve_backend(explicit):
+    if explicit and explicit != "auto":
+        return explicit
+    if shutil.which("claude"):
+        return "claude"
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    if os.environ.get("OPENAI_API_KEY"):
+        return "openai"
+    return "heuristic"
+
+
+def default_model(backend):
+    env = os.environ.get("CLAUDE_REVIEW_MODEL")
+    if env:
+        return env
+    return {"anthropic": "claude-sonnet-4-5",
+            "openai": os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"}.get(backend)
+
+
+def run_claude(prompt, system, model, timeout):
+    cmd = ["claude", "-p"]
+    if model:
+        cmd += ["--model", model]
+    full = cmd + ["--append-system-prompt", system]
+    proc = subprocess.run(full, input=prompt, capture_output=True,
+                          text=True, timeout=timeout)
+    if proc.returncode != 0:
+        err = proc.stderr.strip()
+        if re.search(r"unknown option|bad option|unexpected argument", err, re.I):
+            info("claude CLI rejected --append-system-prompt; retrying without it")
+            proc = subprocess.run(cmd, input=prompt, capture_output=True,
+                                  text=True, timeout=timeout)
+            if proc.returncode == 0:
+                return proc.stdout
+        raise ReviewError("claude CLI failed: %s" % err[:400])
+    if not proc.stdout.strip():
+        raise ReviewError("claude CLI returned empty output")
+    return proc.stdout
+
+
+def run_anthropic(system, user, model, max_tokens, timeout):
+    base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+    data = {"model": model, "max_tokens": max_tokens, "system": system,
+            "messages": [{"role": "user", "content": user}]}
+    status, body = http(
+        "POST", "%s/v1/messages" % base.rstrip("/"),
+        headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                 "anthropic-version": "2023-06-01"},
+        data=data, timeout=timeout)
+    if status != 200:
+        raise ReviewError("Anthropic API returned %d: %s" % (status, body.strip()[:300]))
+    try:
+        j = json.loads(body)
+    except ValueError:
+        raise ReviewError("Anthropic API returned non-JSON: %s" % body.strip()[:200])
+    text = "".join(b.get("text", "") for b in j.get("content", [])
+                   if b.get("type") == "text")
+    if not text.strip():
+        raise ReviewError("Anthropic API returned empty content (stop_reason=%s)"
+                          % j.get("stop_reason"))
+    return text
+
+
+def run_openai(system, user, model, max_tokens, timeout):
+    base = (os.environ.get("OPENAI_BASE_URL")
+            or os.environ.get("OPENAI_API_BASE")
+            or "https://api.openai.com/v1")
+    url = base.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": "Bearer %s" % os.environ["OPENAI_API_KEY"]}
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+    for attempt, mt in ((1, max_tokens), (2, min(max_tokens * 2, 32768))):
+        data = {"model": model, "messages": messages, "max_tokens": mt}
+        status, body = http("POST", url, headers=headers, data=data,
+                            timeout=timeout)
+        if status != 200:
+            raise ReviewError("OpenAI-compatible API returned %d: %s"
+                              % (status, body.strip()[:300]))
+        try:
+            j = json.loads(body)
+        except ValueError:
+            raise ReviewError("OpenAI-compatible API returned non-JSON: %s"
+                              % body.strip()[:200])
+        choices = j.get("choices") or []
+        content = ""
+        if choices:
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") or ""
+        if content.strip():
+            return content
+        if attempt == 1:
+            info("empty completion (finish_reason=%s) — retrying with "
+                 "max_tokens=%d" % (choices[0].get("finish_reason"), mt * 2))
+    raise ReviewError("OpenAI-compatible API returned empty content twice")
+
+
+def cleanup(text):
+    """Strip whitespace and a single wrapping code fence, if present."""
+    t = (text or "").strip()
+    if t.startswith("```"):
+        first_nl = t.find("\n")
+        if first_nl != -1:
+            head = t[3:first_nl].strip().lower()
+            if head in ("", "markdown", "md"):
+                end = t.rstrip().rfind("```")
+                if end > first_nl:
+                    t = t[first_nl + 1:end].strip()
+    return t
+
+
+def validate(text):
+    return [name for (name, rx) in SECTION_RES if not rx.search(text)]
+
+
+# ------------------------------------------------------------- posting -----
+
+def post_review(ctx, review_body, token, timeout, api_root):
+    owner, repo, num = ctx.get("owner"), ctx.get("repo"), ctx.get("number")
+    if not (owner and repo and num):
+        raise ReviewError("--post needs a PR reference (--pr ...), got a local diff")
+    full = "%s\n\n%s" % (MARKER, review_body)
+    base = "%s/repos/%s/%s" % (api_root, owner, repo)
+    for page in range(1, 6):
+        status, body = gh_api(
+            "GET", "%s/issues/%d/comments?per_page=100&page=%d" % (base, num, page),
+            token, timeout, api_root)
+        if status != 200:
+            raise ReviewError("could not list PR comments (HTTP %d): %s"
+                              % (status, body.strip()[:200]))
+        comments = json.loads(body)
+        for c in comments:
+            if (c.get("body") or "").lstrip().startswith(MARKER):
+                status, body = gh_api(
+                    "PATCH", "%s/issues/comments/%d" % (base, c["id"]),
+                    token, timeout, api_root, data={"body": full})
+                if status in (200, 201):
+                    return "updated", c["id"]
+                raise ReviewError("could not update comment (HTTP %d): %s"
+                                  % (status, body.strip()[:200]))
+        if len(comments) < 100:
+            break
+    status, body = gh_api("POST", "%s/issues/%d/comments" % (base, num),
+                          token, timeout, api_root, data={"body": full})
+    if status in (200, 201):
+        try:
+            return "posted", json.loads(body).get("id")
+        except ValueError:
+            return "posted", None
+    return None, "HTTP %d: %s" % (status, body.strip()[:200])
+
+
+# --------------------------------------------------------------- main ------
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="claude-review",
+        description="Fetch a GitHub PR (or a local diff) and produce a "
+                    "structured Markdown review comment: summary of changes, "
+                    "identified risks, improvement suggestions, confidence score.",
+        epilog="Examples:\n"
+               "  claude-review --pr https://github.com/psf/requests/pull/6667\n"
+               "  claude-review --pr owner/repo#123 --backend heuristic\n"
+               "  claude-review --diff-file changes.diff --title \"My change\"\n"
+               "  cat changes.diff | claude-review --diff-file - --title \"My change\"\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--pr", metavar="REF",
+                   help="PR URL (https://github.com/o/r/pull/N), o/r#N, or bare N")
+    p.add_argument("--repo", metavar="OWNER/REPO",
+                   help="repo to use when --pr is a bare number")
+    p.add_argument("--diff-file", metavar="PATH",
+                   help="unified diff to review instead of fetching ('-' = stdin)")
+    p.add_argument("--context-file", metavar="PATH",
+                   help="saved PR-context JSON (see --save-context)")
+    p.add_argument("--save-context", metavar="PATH",
+                   help="write the fetched PR context as JSON")
+    p.add_argument("--title", help="title for local diffs")
+    p.add_argument("--body", help="description for local diffs")
+    p.add_argument("--backend", choices=["auto", "claude", "anthropic",
+                                         "openai", "heuristic"],
+                   help="review backend (default: auto)")
+    p.add_argument("--model", help="model override (or CLAUDE_REVIEW_MODEL)")
+    p.add_argument("--max-diff-lines", type=int, default=DEFAULT_MAX_DIFF_LINES,
+                   help="truncate the diff to N lines (default %d; 0 = no limit)"
+                   % DEFAULT_MAX_DIFF_LINES)
+    p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                   help="LLM max output tokens (default %d)" % DEFAULT_MAX_TOKENS)
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                   help="per-request timeout in seconds (default %d)" % DEFAULT_TIMEOUT)
+    p.add_argument("--output", metavar="FILE",
+                   help="write the review to FILE (default: stdout)")
+    p.add_argument("--post", action="store_true",
+                   help="post the review as a PR comment (idempotent: updates "
+                        "the previous claude-review comment)")
+    p.add_argument("--print-prompt", action="store_true",
+                   help="print the assembled prompt (system + user) and exit")
+    p.add_argument("--print-pr", action="store_true",
+                   help="print the parsed --pr reference as JSON and exit")
+    p.add_argument("--agent-file", metavar="PATH",
+                   help="sub-agent markdown (default: agents/pr-reviewer.md "
+                        "next to this script)")
+    p.add_argument("--token", help="GitHub token (default $GITHUB_TOKEN / "
+                                   "$GH_TOKEN / gh auth token)")
+    p.add_argument("--api-url", metavar="URL",
+                   default=os.environ.get("GITHUB_API_URL") or "https://api.github.com",
+                   help="GitHub API root (default https://api.github.com)")
+    p.add_argument("--no-gh", action="store_true",
+                   help="never use the gh CLI for fetching, even if present")
+    p.add_argument("--version", action="version", version="claude-review " + VERSION)
+    return p.parse_args(argv)
+
+
+def run(args):
+    # --print-pr: parse only, no network
+    if args.print_pr:
+        if not args.pr:
+            raise ReviewError("--print-pr needs --pr REF")
+        owner, repo, num = parse_pr_ref(args.pr, args.repo)
+        print(json.dumps({"owner": owner, "repo": repo, "number": num}))
+        return 0
+
+    # context
+    if args.context_file:
+        with open(args.context_file, "r", encoding="utf-8") as fh:
+            ctx = json.load(fh)
+        for key in ("diff",):
+            if key not in ctx:
+                raise ReviewError("%s: context JSON has no %r"
+                                  % (args.context_file, key))
+        ctx.setdefault("diff_truncated", False)
+        info("loaded PR context from %s" % args.context_file)
+    elif args.pr:
+        owner, repo, num = parse_pr_ref(args.pr, args.repo)
+        ctx = fetch_context(args, owner, repo, num)
+    elif args.diff_file:
+        ctx = local_context(args)
+    else:
+        raise ReviewError("nothing to review: pass --pr REF, --diff-file PATH, "
+                          "or --context-file PATH (see --help)")
+
+    if args.save_context:
+        with open(args.save_context, "w", encoding="utf-8") as fh:
+            json.dump(ctx, fh, indent=2, ensure_ascii=False)
+        info("saved PR context to %s" % args.save_context)
+
+    # truncate once; both the prompt and the heuristic see the same diff
+    ctx["diff"], ctx["diff_truncated"] = truncate_diff(ctx.get("diff") or "",
+                                                       args.max_diff_lines)
+
+    # agent (system prompt) — required for LLM backends and --print-prompt
+    agent_path = find_agent(args.agent_file)
+    agent_meta, agent_body = load_agent(agent_path)
+    info("agent: %s (name=%s)" % (agent_path, agent_meta.get("name")))
+
+    prompt = build_prompt(ctx)
+
+    if args.print_prompt:
+        print("=== SYSTEM (%s) ===" % agent_path)
+        print(agent_body)
+        print("\n=== USER ===")
+        print(prompt)
+        return 0
+
+    backend = resolve_backend(args.backend)
+    if backend not in ("claude", "anthropic", "openai", "heuristic"):
+        raise ReviewError("unknown backend: %s" % backend)
+    model = args.model or default_model(backend)
+    missing = []
+
+    if backend == "heuristic":
+        info("backend: heuristic (deterministic, no LLM)")
+        review = heuristic_review(ctx)
+    else:
+        info("backend: %s%s" % (backend, (" model=%s" % model) if model else ""))
+        if backend == "claude":
+            review = run_claude(prompt, agent_body, model, args.timeout)
+        elif backend == "anthropic":
+            review = run_anthropic(agent_body, prompt, model,
+                                   args.max_tokens, args.timeout)
+        else:
+            review = run_openai(agent_body, prompt, model,
+                                args.max_tokens, args.timeout)
+        review = cleanup(review)
+
+        missing = validate(review)
+        if missing and backend != "heuristic":
+            info("validation: missing %s — retrying once with a corrective note"
+                 % ", ".join(missing))
+            retry = (prompt + "\n\nNOTE: the previous reply was missing these "
+                     "required headings: %s. Return the COMPLETE review with "
+                     "exactly the four headings." % ", ".join(missing))
+            if backend == "claude":
+                review = cleanup(run_claude(retry, agent_body, model, args.timeout))
+            elif backend == "anthropic":
+                review = cleanup(run_anthropic(agent_body, retry, model,
+                                               args.max_tokens, args.timeout))
+            else:
+                review = cleanup(run_openai(agent_body, retry, model,
+                                            args.max_tokens, args.timeout))
+            missing = validate(review)
+            if missing:
+                info("WARNING: still missing after retry: %s" % ", ".join(missing))
+
+    # output
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(review + "\n")
+        info("wrote %s (%d bytes)" % (args.output, len(review) + 1))
+    if args.post or not args.output:
+        print(review)
+
+    exit_code = 0
+    if missing and backend != "heuristic":
+        exit_code = 1
+    elif missing:
+        exit_code = 0  # heuristic always emits the contract; belt and braces
+
+    if args.post:
+        token = github_token(args.token)
+        result, detail = post_review(ctx, review, token, args.timeout,
+                                     args.api_url)
+        if result:
+            info("review %s as PR comment (id=%s)" % (result, detail))
+        else:
+            info("WARNING: could not post comment (%s) — review printed above"
+                 % detail)
+    return exit_code
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        return run(args)
+    except ReviewError as exc:
+        info("error: %s" % exc)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

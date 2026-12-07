@@ -1,0 +1,60 @@
+# PR Review — run the pr-reviewer sub-agent on every pull request and post
+# (or update) its structured review comment on the PR.
+#
+# Install: copy this file to .github/workflows/pr-review.yml in your repo.
+# Secrets: ANTHROPIC_API_KEY is optional — without it (and without a
+#          `claude` CLI or OPENAI_API_KEY) the review falls back to the
+#          deterministic heuristic backend, so the Action never fails for
+#          want of a key. GITHUB_TOKEN is provided automatically and is
+#          used to post the comment.
+#
+# The review always contains exactly four sections:
+#   ## Summary of changes · ## Identified risks ·
+#   ## Improvement suggestions · ## Confidence score: Low|Medium|High
+
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to review (workflow_dispatch only)
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: "pr-review-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Review PR and post comment
+        env:
+          ANTHROPIC_API_KEY: "*** secrets.ANTHROPIC_API_KEY }}"
+          OPENAI_API_KEY: "*** secrets.OPENAI_API_KEY }}"
+          GITHUB_TOKEN: "*** secrets.GITHUB_TOKEN }}"
+          CLAUDE_REVIEW_MODEL: "${{ vars.CLAUDE_REVIEW_MODEL }}"
+        run: |
+          if [ -n "${{ inputs.pr }}" ]; then
+            PR_REF="${{ github.repository }}#${{ inputs.pr }}"
+          else
+            PR_REF="${{ github.event.pull_request.html_url }}"
+          fi
+          echo "Reviewing $PR_REF"
+          python3 pr-reviewer/claude-review --pr "$PR_REF" --post
