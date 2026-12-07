@@ -10,6 +10,7 @@ Blocked patterns:
   - git push --force / git push -f (not --force-with-lease, which is safe)
   - TRUNCATE (SQL)
   - DELETE FROM without a WHERE clause (SQL)
+  - bash -c / sh -c / eval wrappers (the inner command is checked too)
 
 Every blocked attempt is logged to ~/.claude/hooks/blocked.log with a
 timestamp, the attempted command, and the project path, and a clear
@@ -27,10 +28,34 @@ Hook protocol (Claude Code):
 import json
 import os
 import re
+import shlex
 import sys
 from datetime import datetime, timezone
 
 LOG_PATH = os.path.expanduser("~/.claude/hooks/blocked.log")
+
+
+def _strip_leading_wrappers(s):
+    """Strip leading sudo / command / env wrappers with their flags and
+    VAR=value assignments, e.g. `sudo -u alice rm -rf` -> `rm -rf`.
+    """
+    while True:
+        m = re.match(r"^(sudo|command|env)\b\s*", s)
+        if not m:
+            break
+        s = s[m.end():]
+        while True:
+            m2 = re.match(r"^(?:-[a-zA-Z]+\s+|\w+=\\S+\s+)", s)
+            if not m2:
+                break
+            tok = m2.group(0).strip()
+            s = s[m2.end():]
+            # -u takes a username argument.
+            if tok == "-u":
+                m3 = re.match(r"^\S+\s*", s)
+                if m3:
+                    s = s[m3.end():]
+    return s
 
 
 def _rm_is_destructive(command):
@@ -43,25 +68,7 @@ def _rm_is_destructive(command):
     """
     segments = re.split(r"[;&|]+|\n", command)
     for seg in segments:
-        s = seg.strip()
-        # Strip leading wrappers (sudo / command / env) with their flags
-        # and VAR=value assignments, e.g. `sudo -u alice rm -rf`.
-        while True:
-            m = re.match(r"^(sudo|command|env)\b\s*", s)
-            if not m:
-                break
-            s = s[m.end():]
-            while True:
-                m2 = re.match(r"^(?:-[a-zA-Z]+\s+|\w+=\\S+\s+)", s)
-                if not m2:
-                    break
-                tok = m2.group(0).strip()
-                s = s[m2.end():]
-                # -u takes a username argument.
-                if tok == "-u":
-                    m3 = re.match(r"^\S+\s*", s)
-                    if m3:
-                        s = s[m3.end():]
+        s = _strip_leading_wrappers(seg.strip())
         m = re.match(r"^rm\b\s*(.*)$", s, re.DOTALL)
         if not m:
             continue
@@ -87,6 +94,43 @@ def _rm_is_destructive(command):
         if has_r and has_f:
             return True
     return False
+
+
+def _unwrap_shell_wrappers(command):
+    """Inner commands hidden behind bash -c / sh -c / eval.
+
+    `bash -c "rm -rf /tmp/x"` runs rm -rf, so the hook must inspect the
+    inner string too. Handles a leading sudo, nested wrappers (depth
+    <= 3), and quoted or unquoted inner commands. Returns the list of
+    inner command strings (possibly empty).
+    """
+    inners = []
+    frontier = [command]
+    for _ in range(3):
+        nxt = []
+        for cmd in frontier:
+            for seg in re.split(r"[;&|]+|\n", cmd):
+                s = _strip_leading_wrappers(seg.strip())
+                try:
+                    tokens = shlex.split(s)
+                except ValueError:
+                    continue
+                if not tokens:
+                    continue
+                inner = None
+                if tokens[0] in ("bash", "sh"):
+                    if "-c" in tokens[1:]:
+                        idx = tokens.index("-c", 1)
+                        inner = " ".join(tokens[idx + 1:])
+                elif tokens[0] == "eval":
+                    inner = " ".join(tokens[1:])
+                if inner:
+                    inners.append(inner)
+                    nxt.append(inner)
+        frontier = nxt
+        if not frontier:
+            break
+    return inners
 
 
 # (pattern, human-readable reason)
@@ -126,10 +170,8 @@ def _delete_without_where(command):
     return False
 
 
-def check(command):
-    """Return the block reason for a command, or None when it is allowed."""
-    if not command or not command.strip():
-        return None
+def _check_single(command):
+    """Block reason for one command string, or None when allowed."""
     if _rm_is_destructive(command):
         return (
             "rm with recursive + force flags (-rf) can irreversibly delete "
@@ -145,6 +187,21 @@ def check(command):
             "the table. Add a WHERE clause that limits the rows, or confirm "
             "the exact scope first."
         )
+    return None
+
+
+def check(command):
+    """Return the block reason for a command, or None when it is allowed.
+
+    The command itself is checked, plus any inner command hidden behind
+    bash -c / sh -c / eval wrappers.
+    """
+    if not command or not command.strip():
+        return None
+    for candidate in [command] + _unwrap_shell_wrappers(command):
+        reason = _check_single(candidate)
+        if reason is not None:
+            return reason
     return None
 
 

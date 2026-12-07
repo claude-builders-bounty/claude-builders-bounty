@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Test suite for block-destructive.py (37 hook cases + installer check).
+"""Test suite for block-destructive.py (39 hook cases + installer check).
 
 Run:  python3 test_hook.py
-Expects: 37/37 hook cases PASS and the installer one-liner from
+Expects: 39/39 hook cases PASS and the installer one-liner from
 hooks/README.md registers exactly one hook entry when run twice.
 Exit 0 when everything passes.
 """
@@ -20,6 +20,8 @@ CASES = [
     ("rm -f -r /tmp/foo", True, "rm -f -r"),
     ("sudo rm -rf /", True, "sudo rm -rf"),
     ("sudo -u alice rm -rf /tmp/x", True, "sudo -u rm -rf"),
+    ('bash -c "rm -rf /tmp/x"', True, "bash -c rm -rf"),
+    ('eval "rm -rf /tmp/x"', True, "eval rm -rf"),
     ("rm --recursive --force /tmp/x", True, "rm long flags"),
     ("rm --force --recursive /tmp/x", True, "rm long flags reversed"),
     ("ls /tmp; rm -rf /tmp/foo", True, "rm after semicolon"),
