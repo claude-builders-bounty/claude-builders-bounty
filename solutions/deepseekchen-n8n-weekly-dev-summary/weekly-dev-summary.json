@@ -1,0 +1,388 @@
+{
+  "name": "Weekly dev summary",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                5
+              ],
+              "triggerAtHour": 17,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111111",
+      "name": "Every Friday 17:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "since",
+              "value": "={{ $now.minus({ days: 7 }).toFormat('yyyy-LL-dd') }}",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "until",
+              "value": "={{ $now.toFormat('yyyy-LL-dd') }}",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "repo",
+              "value": "={{ $env.GITHUB_REPO }}",
+              "type": "string"
+            },
+            {
+              "id": "a4",
+              "name": "language",
+              "value": "={{ $env.SUMMARY_LANGUAGE || 'en' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Set window",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/search/issues?q=repo:{{ $('Set window').first().json.repo }}%20is:pr%20is:merged%20merged:%3E={{ $('Set window').first().json.since }}&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "33333333-3333-4333-8333-333333333333",
+      "name": "Merged PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/repos/{{ $('Set window').first().json.repo }}/commits?since={{ $('Set window').first().json.since }}T00:00:00Z&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "44444444-4444-4444-8444-444444444444",
+      "name": "Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "=https://api.github.com/search/issues?q=repo:{{ $('Set window').first().json.repo }}%20is:issue%20is:closed%20closed:%3E={{ $('Set window').first().json.since }}&per_page=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "name": "Closed issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// GitHub search endpoints return { total_count, items } as one item.\n// /repos/{repo}/commits returns a bare array, which n8n splits into one item\n// per commit. Read every item and flatten by shape - never `.first().json`.\nconst allJson = name => $(name).all().map(item => item.json);\n\nconst asItems = value => {\n  if (Array.isArray(value)) return value;\n  if (!value || typeof value !== 'object') return [];\n  if (Array.isArray(value.items)) return value.items;\n  return Object.keys(value).length ? [value] : [];\n};\n\nconst prs = allJson('Merged PRs').flatMap(asItems);\nconst commits = allJson('Commits').flatMap(asItems);\nconst issues = allJson('Closed issues').flatMap(asItems);\nconst window = $('Set window').first().json || {};\n\nconst text = value => String(value == null ? '' : value).trim();\n\nconst prList = prs.map(pr => ({\n  number: pr.number,\n  title: text(pr.title).slice(0, 200),\n  author: text((pr.user && pr.user.login) || 'unknown'),\n  url: pr.html_url || '',\n  labels: (Array.isArray(pr.labels) ? pr.labels : [])\n    .map(label => text(label && label.name)).filter(Boolean)\n}));\n\nconst issueList = issues.map(issue => ({\n  number: issue.number,\n  title: text(issue.title).slice(0, 200),\n  url: issue.html_url || '',\n  labels: (Array.isArray(issue.labels) ? issue.labels : [])\n    .map(label => text(label && label.name)).filter(Boolean)\n}));\n\nconst commitList = commits.map(commit => ({\n  sha: text(commit.sha).slice(0, 7),\n  message: text(commit.commit && commit.commit.message).split('\\n')[0].slice(0, 200),\n  author: text((commit.commit && commit.commit.author && commit.commit.author.name) || 'unknown')\n}));\n\nconst tally = (entries, key) => {\n  const counts = {};\n  for (const entry of entries) {\n    const name = entry[key] || 'unknown';\n    counts[name] = (counts[name] || 0) + 1;\n  }\n  return Object.keys(counts)\n    .map(name => ({ name: name, count: counts[name] }))\n    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))\n    .slice(0, 8);\n};\n\n// PR authors are GitHub logins; commit authors are git author names. They are\n// different identity namespaces, so they are counted and reported separately.\nconst prAuthors = tally(prList, 'author');\nconst commitAuthors = tally(commitList, 'author');\n\nreturn [{\n  json: {\n    window: window,\n    language: window.language || 'en',\n    stats: {\n      merged_prs: prList.length,\n      commits: commitList.length,\n      closed_issues: issueList.length,\n      pr_authors: prAuthors.length,\n      commit_authors: commitAuthors.length\n    },\n    contributors: { prAuthors: prAuthors, commitAuthors: commitAuthors },\n    prs: prList.slice(0, 40),\n    issues: issueList.slice(0, 40),\n    commits: commitList.slice(0, 40)\n  }\n}];\n"
+      },
+      "id": "55555555-5555-4555-8555-555555555555",
+      "name": "Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const digest = $json;\n// SUMMARY_LANGUAGE is a two-value prompt label (English or French), not a full\n// translation layer: any other value falls back to English.\nconst label = (digest.language || 'en') === 'fr' ? 'French' : 'English';\nconst prompt = [\n  'You write a concise weekly engineering digest for a product team.',\n  'Use only the data below. 5-8 bullet points, no fluff, name risks and open questions.',\n  'Write in ' + label + '.',\n  '',\n  'DATA:',\n  JSON.stringify(digest, null, 2)\n].join('\\n');\n\nreturn [{ json: { prompt: prompt, digest: digest } }];\n"
+      },
+      "id": "66666666-6666-4666-8666-666666666666",
+      "name": "Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514', max_tokens: 1500, messages: [{ role: 'user', content: $json.prompt }] }) }}",
+        "options": {}
+      },
+      "id": "77777777-7777-4777-8777-777777777777",
+      "name": "Claude",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1660,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const digest = $('Prompt').first().json.digest;\nconst answer = $json;\nconst text = ((answer.content || []).map(part => part.text || '').join('')).trim();\n\nconst bullets = (digest.prs || []).slice(0, 10)\n  .map(pr => '- #' + pr.number + ' ' + pr.title + ' — @' + pr.author)\n  .join('\\n');\nconst issues = (digest.issues || []).slice(0, 10)\n  .map(issue => '- #' + issue.number + ' ' + issue.title)\n  .join('\\n');\nconst contributors = digest.contributors || {};\nconst topPr = (contributors.prAuthors || []).slice(0, 5)\n  .map(person => '- ' + person.name + ': ' + person.count + ' merged PR(s)')\n  .join('\\n');\nconst topCommit = (contributors.commitAuthors || []).slice(0, 5)\n  .map(person => '- ' + person.name + ': ' + person.count + ' commit(s)')\n  .join('\\n');\n\nconst markdown = [\n  '*Weekly dev summary (' + digest.window.since + ' → ' + digest.window.until + ')*',\n  '',\n  text || '_Claude returned no text._',\n  '',\n  '*Merged PRs (' + digest.stats.merged_prs + ')*',\n  bullets || '_none_',\n  '',\n  '*Closed issues (' + digest.stats.closed_issues + ')*',\n  issues || '_none_',\n  '',\n  '*Top PR authors (GitHub login)*',\n  topPr || '_none_',\n  '',\n  '*Top commit authors (git name)*',\n  topCommit || '_none_'\n].join('\\n');\n\nreturn [{ json: { markdown: markdown, stats: digest.stats } }];\n"
+      },
+      "id": "88888888-8888-4888-8888-888888888888",
+      "name": "Format for Slack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1900,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.markdown }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "99999999-9999-4999-8999-999999999999",
+      "name": "Post to Slack webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2140,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Every Friday 17:00": {
+      "main": [
+        [
+          {
+            "node": "Set window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set window": {
+      "main": [
+        [
+          {
+            "node": "Merged PRs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merged PRs": {
+      "main": [
+        [
+          {
+            "node": "Commits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commits": {
+      "main": [
+        [
+          {
+            "node": "Closed issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Closed issues": {
+      "main": [
+        [
+          {
+            "node": "Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Digest": {
+      "main": [
+        [
+          {
+            "node": "Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt": {
+      "main": [
+        [
+          {
+            "node": "Claude",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude": {
+      "main": [
+        [
+          {
+            "node": "Format for Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format for Slack": {
+      "main": [
+        [
+          {
+            "node": "Post to Slack webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Every Friday 17:00: GitHub PRs + commits + closed issues from the last 7 days -> Claude digest -> Slack incoming webhook."
+  }
+}
