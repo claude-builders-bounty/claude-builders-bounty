@@ -1,0 +1,455 @@
+{
+  "name": "Weekly Dev Summary — GitHub → Claude → Discord",
+  "nodes": [
+    {
+      "id": "e2ec3d2b-e99c-48b6-8370-35a3ccfe169a",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -860,
+        -320
+      ],
+      "parameters": {
+        "content": "## Weekly Dev Summary\n\n**GitHub → Claude → Discord**\n\nFires every Friday at 17:00 (`0 17 * * 5`).\nEverything configurable lives in the **Config** node —\nnothing is hard-coded downstream.",
+        "height": 240,
+        "width": 480
+      }
+    },
+    {
+      "id": "45af9d2d-0983-4240-9c06-4e0d01d755e6",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -340,
+        -300
+      ],
+      "parameters": {
+        "content": "## Config node\n\nSet these before the first run:\n\n- `GITHUB_REPO` — `owner/repo`\n- `ANTHROPIC_API_KEY` — ***\n- `DISCORD_WEBHOOK_URL` — destination\n- `LANGUAGE` — `EN` or `FR`\n\nOptional: `GITHUB_TOKEN`, `CLAUDE_MODEL`.",
+        "height": 280,
+        "width": 440
+      }
+    },
+    {
+      "id": "25b6ca16-7854-45dc-9795-18209eb9c4d3",
+      "name": "Weekly Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -560,
+        60
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 17 * * 5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "46d1d0b6-48ee-4889-839e-c55314418687",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        -320,
+        60
+      ],
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "355ee965-484c-4e01-9320-d6c6dc0032bc",
+              "name": "GITHUB_REPO",
+              "value": "n8n-io/n8n",
+              "type": "string"
+            },
+            {
+              "id": "9ba3a76a-f0c2-4fac-a387-2fe1d708b466",
+              "name": "GITHUB_TOKEN",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "eea4d5e3-a5b6-4227-8fce-065693a86104",
+              "name": "LANGUAGE",
+              "value": "EN",
+              "type": "string"
+            },
+            {
+              "id": "b334c9a1-b47b-4f58-91e7-57fed1bd24aa",
+              "name": "ANTHROPIC_API_KEY",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "565e393f-3a4a-49cc-98ee-a92080c4a686",
+              "name": "CLAUDE_MODEL",
+              "value": "claude-sonnet-4-20250514",
+              "type": "string"
+            },
+            {
+              "id": "87c79df8-4c7e-483a-b893-6e88747077a1",
+              "name": "DISCORD_WEBHOOK_URL",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false
+      }
+    },
+    {
+      "id": "d35c0172-c348-47f0-9c0d-793108051f90",
+      "name": "Fetch Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -40,
+        -80
+      ],
+      "parameters": {
+        "method": "GET",
+        "authentication": "none",
+        "sendQuery": true,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $json.GITHUB_TOKEN ? 'Bearer ' + $json.GITHUB_TOKEN : '' }}"
+            }
+          ]
+        },
+        "url": "=https://api.github.com/repos/{{ $json.GITHUB_REPO }}/commits",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "since",
+              "value": "={{ $now.minus({days: 7}).toISO() }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            }
+          ]
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "b3c9188f-0501-45a4-9929-a5a54af0a2a7",
+      "name": "Fetch Closed Issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -40,
+        60
+      ],
+      "parameters": {
+        "method": "GET",
+        "authentication": "none",
+        "sendQuery": true,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $json.GITHUB_TOKEN ? 'Bearer ' + $json.GITHUB_TOKEN : '' }}"
+            }
+          ]
+        },
+        "url": "https://api.github.com/search/issues",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "=repo:{{ $json.GITHUB_REPO }} is:issue is:closed closed:>={{ $now.minus({days: 7}).toFormat('yyyy-LL-dd') }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "22bf5293-65da-4ea5-a692-0295c45ea808",
+      "name": "Fetch Merged PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -40,
+        200
+      ],
+      "parameters": {
+        "method": "GET",
+        "authentication": "none",
+        "sendQuery": true,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $json.GITHUB_TOKEN ? 'Bearer ' + $json.GITHUB_TOKEN : '' }}"
+            }
+          ]
+        },
+        "url": "https://api.github.com/search/issues",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "=repo:{{ $json.GITHUB_REPO }} is:pr is:merged merged:>={{ $now.minus({days: 7}).toFormat('yyyy-LL-dd') }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "38428b5b-7f95-451d-a80d-3f5f48199f75",
+      "name": "Merge Activity",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.3,
+      "position": [
+        220,
+        60
+      ],
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 3
+      }
+    },
+    {
+      "id": "762d5af2-f520-4b82-a9f6-e1128d89149f",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        60
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ─────────────────────────────────────────────────────────────\n// Build the weekly-summary prompt from the merged GitHub data.\n// Input : one item per commit + the two search envelopes\n//         (closed issues, merged PRs) from the Merge node.\n// Config: $('Config') → GITHUB_REPO, LANGUAGE.\n// Output: one item { prompt } for the Claude API call.\n// ─────────────────────────────────────────────────────────────\nconst cfg = $('Config').first().json;\nconst repo = (cfg.GITHUB_REPO || '').trim();\nconst french = String(cfg.LANGUAGE || 'EN').trim().toUpperCase() === 'FR';\n\nconst day = (d) => d.toISOString().slice(0, 10);\nconst weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);\nconst period = `${day(weekAgo)} → ${day(new Date())}`;\n\n// ── bucket the merged items ──────────────────────────────────\nconst items = $input.all().map((i) => i.json);\nconst commits = items.filter((i) => i && i.sha && i.commit);\nconst envelopes = items.filter((i) => i && Array.isArray(i.items));\n\n// A search envelope is the PR one iff its items carry pull_request;\n// empty envelopes are assigned to whichever kind is still missing.\nlet issues = [];\nlet pulls = [];\nlet issueTotal = null;\nlet pullTotal = null;\nconst empties = [];\nfor (const env of envelopes) {\n  if (env.items.length > 0 && env.items[0].pull_request) {\n    pulls = env.items;\n    pullTotal = env.total_count;\n  } else if (env.items.length > 0) {\n    issues = env.items;\n    issueTotal = env.total_count;\n  } else {\n    empties.push(env);\n  }\n}\nfor (const env of empties) {\n  if (issueTotal === null) issueTotal = env.total_count;\n  else if (pullTotal === null) pullTotal = env.total_count;\n  else issues = issues.concat(env.items);\n}\nif (issueTotal === null) issueTotal = 0;\nif (pullTotal === null) pullTotal = 0;\n\n// ── format the activity lists (capped to keep the prompt small) ──\nconst MAX = { commits: 80, issues: 50, pulls: 50 };\nconst commitLines = commits.slice(0, MAX.commits).map((c) => {\n  const sha = String(c.sha).slice(0, 7);\n  const msg = String((c.commit && c.commit.message) || '').split('\\n')[0].slice(0, 100);\n  const who = (c.author && c.author.login) || (c.commit.author && c.commit.author.name) || 'unknown';\n  return `- ${sha} ${msg} (${who})`;\n});\nif (commits.length > MAX.commits) {\n  commitLines.push(`- …and ${commits.length - MAX.commits} more commits`);\n}\nconst issueLines = issues.slice(0, MAX.issues).map((i) => `- #${i.number} ${i.title}`);\nif (issues.length > MAX.issues) {\n  issueLines.push(`- …and ${issues.length - MAX.issues} more issues`);\n}\nconst pullLines = pulls.slice(0, MAX.pulls).map((p) => {\n  const who = (p.user && p.user.login) || 'unknown';\n  return `- #${p.number} ${p.title} (@${who})`;\n});\nif (pulls.length > MAX.pulls) {\n  pullLines.push(`- …and ${pulls.length - MAX.pulls} more PRs`);\n}\n\nconst block = (label, total, lines) =>\n  `${label} — ${total} total:\\n${lines.length ? lines.join('\\n') : '(none)'}`;\nconst activity = [\n  block('COMMITS this week', commits.length, commitLines),\n  block('CLOSED ISSUES this week', issueTotal, issueLines),\n  block('MERGED PULL REQUESTS this week', pullTotal, pullLines),\n].join('\\n\\n');\n\n// ── the prompt ───────────────────────────────────────────────\nconst prompt = french\n  ? `Tu es responsible des mises à jour hebdomadaires du dépôt GitHub « ${repo} ».\\n\\n` +\n    `Voici son activité entre le ${day(weekAgo)} et le ${day(new Date())} (7 derniers jours) :\\n\\n` +\n    `${activity}\\n\\n` +\n    `Rédige un résumé narratif de la semaine en français :\\n` +\n    `- 3 à 5 paragraphes coulant (pas de listes à puces dans le résumé final)\\n` +\n    `- Commence par un titre markdown de niveau 2 nommant le dépôt et la période (${period})\\n` +\n    `- Mets en avant les thèmes : fonctionnalités, correctifs, PR notables, issues fermées\\n` +\n    `- Cite les contributeurs par leur login quand c'est pertinent\\n` +\n    `- Ton chaleureux et professionnel, à destination d'une équipe produit\\n` +\n    `- Markdown Discord (gras, titres) ; maximum ~1800 caractères\\n` +\n    `- Si une catégorie est vide, dis-le simplement au lieu d'inventer\\n`\n  : `You are the weekly release-notes writer for the GitHub repository \"${repo}\".\\n\\n` +\n    `Here is its activity from ${day(weekAgo)} to ${day(new Date())} (the last 7 days):\\n\\n` +\n    `${activity}\\n\\n` +\n    `Write a narrative weekly summary in English:\\n` +\n    `- 3 to 5 flowing paragraphs (no bullet lists in the final summary)\\n` +\n    `- Start with a level-2 markdown heading naming the repo and the period (${period})\\n` +\n    `- Highlight themes: new features, fixes, notable PRs, closed issues\\n` +\n    `- Name contributors by login where relevant\\n` +\n    `- Tone: warm and professional, for a product team\\n` +\n    `- Discord markdown (bold, headings); at most ~1800 characters\\n` +\n    `- If a category is empty, say so plainly instead of inventing\\n`;\n\nreturn [{ json: { prompt, repo } }];\n"
+      }
+    },
+    {
+      "id": "722b9676-b5d6-447b-86a5-24356d25a5a7",
+      "name": "Ask Claude",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $('Config').first().json.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({model: $('Config').first().json.CLAUDE_MODEL, max_tokens: 1500, messages: [{role: 'user', content: $json.prompt}]}) }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "0cd99714-190c-469f-b0b8-2b7123452b8f",
+      "name": "Format & Split",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        60
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ─────────────────────────────────────────────────────────────\n// Extract Claude's text and split it into Discord-safe chunks\n// (Discord rejects messages over 2000 characters).\n// Input : the Claude API response item.\n// Output: one item { content } per Discord message.\n// ─────────────────────────────────────────────────────────────\nconst LIMIT = 1900;\nconst resp = $input.first().json;\nconst blocks = Array.isArray(resp.content) ? resp.content : [];\nlet text = blocks\n  .filter((b) => b && b.type === 'text' && typeof b.text === 'string')\n  .map((b) => b.text)\n  .join('\\n\\n')\n  .trim();\nif (!text) text = '_(Claude returned an empty summary — check the Ask Claude node.)_';\n\nconst chunks = [];\nconst pushHard = (s) => {\n  while (s.length > LIMIT) {\n    chunks.push(s.slice(0, LIMIT));\n    s = s.slice(LIMIT);\n  }\n  return s;\n};\nlet cur = '';\nfor (const para of text.split(/\\n{2,}/)) {\n  const candidate = cur ? `${cur}\\n\\n${para}` : para;\n  if (candidate.length <= LIMIT) {\n    cur = candidate;\n    continue;\n  }\n  if (cur) chunks.push(cur);\n  cur = pushHard(para);\n}\nif (cur) chunks.push(cur);\nif (!chunks.length) chunks.push(text.slice(0, LIMIT));\n\nreturn chunks.map((content) => ({ json: { content } }));\n"
+      }
+    },
+    {
+      "id": "67f04703-7ecf-4801-8173-3f72f0cb438c",
+      "name": "Post to Discord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.DISCORD_WEBHOOK_URL }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({content: $json.content}) }}"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Weekly Trigger": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch Commits",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Closed Issues",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Merged PRs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Commits": {
+      "main": [
+        [
+          {
+            "node": "Merge Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Closed Issues": {
+      "main": [
+        [
+          {
+            "node": "Merge Activity",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Fetch Merged PRs": {
+      "main": [
+        [
+          {
+            "node": "Merge Activity",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Merge Activity": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Ask Claude",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Claude": {
+      "main": [
+        [
+          {
+            "node": "Format & Split",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format & Split": {
+      "main": [
+        [
+          {
+            "node": "Post to Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
