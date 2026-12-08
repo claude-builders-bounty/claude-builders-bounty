@@ -50,7 +50,7 @@ trap 'rm -rf "$TMP"' EXIT
 for section in Added Fixed Changed Removed; do : >"$TMP/$section"; done
 
 count=0
-while IFS=$'\x1f' read -r hash subject body; do
+while IFS= read -r -d '' hash && IFS= read -r -d '' subject && IFS= read -r -d '' body; do
   [[ -n ${subject:-} ]] || continue
   lower=$(printf '%s' "$subject" | tr '[:upper:]' '[:lower:]')
   combined=$(printf '%s\n%s' "$subject" "${body:-}")
@@ -70,7 +70,7 @@ while IFS=$'\x1f' read -r hash subject body; do
   clean=${subject//$'\n'/ }
   printf -- '- %s (`%s`)\n' "$clean" "$hash" >>"$TMP/$section"
   count=$((count + 1))
-done < <(git log --reverse --no-merges --format='%h%x1f%s%x1f%b' "$RANGE")
+done < <(git log -z --reverse --no-merges --format=tformat:'%h%x00%s%x00%b' "$RANGE")
 
 ((count > 0)) || { echo "No non-merge commits found in range $RANGE" >&2; exit 1; }
 
