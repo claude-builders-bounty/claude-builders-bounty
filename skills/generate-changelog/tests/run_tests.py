@@ -29,8 +29,8 @@ def test_get_last_tag():
 def test_get_commits_since():
     """Test getting commits since a tag."""
     commits = get_commits_since('v1.1.0', TEST_REPO)
-    assert len(commits) == 2, f"Expected 2 commits, got {len(commits)}"
-    # Check they're the right commits (after v1.1.0)
+    # After v1.1.0 there are 3 commits including cleanup
+    assert len(commits) == 3, f"Expected 3 commits, got {len(commits)}: {[c['subject'] for c in commits]}"
     subjects = [c['subject'] for c in commits]
     assert 'feat: implement awesome feature' in subjects
     assert 'bug: patch security issue' in subjects
@@ -92,8 +92,10 @@ def test_generate_changelog():
     assert '## [v1.1.0]' in changelog
     assert '### Added' in changelog
     assert '### Fixed' in changelog
+    assert '### Changed' in changelog  # chore: cleanup test files
     assert 'feat: implement awesome feature' in changelog
     assert 'bug: patch security issue' in changelog
+    assert 'chore: cleanup test files' in changelog
     print("✓ test_generate_changelog passed")
 
 
@@ -116,6 +118,7 @@ def test_full_integration():
     assert '# Changelog' in content
     assert 'feat: implement awesome feature' in content
     assert 'bug: patch security issue' in content
+    assert 'chore: cleanup test files' in content
     
     # Cleanup
     output_file.unlink()
