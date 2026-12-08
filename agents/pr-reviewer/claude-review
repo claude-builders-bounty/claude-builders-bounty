@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""claude-review — review a GitHub PR with Claude and print structured Markdown.
+
+Usage:
+    ./claude-review --pr https://github.com/owner/repo/pull/123
+    ./claude-review --pr <url> --out review.md
+    ./claude-review --pr <url> --dry-run          # fetch + build prompt, no API call
+
+Requires:
+    ANTHROPIC_API_KEY   (unless --dry-run)
+    GITHUB_TOKEN        (optional; raises GitHub rate limits / works on private repos)
+
+Standard library only — no pip install.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+API_URL = "https://api.anthropic.com/v1/messages"
+DEFAULT_MODEL = "claude-sonnet-4-20250514"
+PR_PATTERN = re.compile(r"github\.com/([^/]+)/([^/]+)/pull/(\d+)")
+
+SYSTEM_PROMPT = (
+    "You are a senior software engineer doing a careful pull-request review. "
+    "Be concrete and specific: cite files, functions, and line-level behavior. "
+    "Do not invent code that is not in the diff. Prefer a few high-value findings "
+    "over a long list of nitpicks."
+)
+
+REVIEW_TEMPLATE = """## Summary of changes
+<2-3 sentences describing what this PR does and why>
+
+## Identified risks
+- <risk, severity: high/medium/low, and why>
+
+## Improvement suggestions
+- <concrete, actionable suggestion>
+
+## Confidence score
+<Low | Medium | High> — <one sentence explaining the score>
+"""
+
+
+def _request(url: str, headers: dict[str, str], data: bytes | None = None,
+             method: str | None = None) -> bytes:
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return response.read()
+
+
+def parse_pr_url(url: str) -> tuple[str, str, int]:
+    match = PR_PATTERN.search(url)
+    if not match:
+        sys.exit(f"claude-review: not a GitHub PR URL: {url}")
+    return match.group(1), match.group(2), int(match.group(3))
+
+
+def fetch_pr(owner: str, repo: str, number: int,
+             token: str | None) -> tuple[dict, str]:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "claude-review"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    meta_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
+    meta = json.loads(_request(meta_url, headers))
+
+    diff_headers = dict(headers)
+    diff_headers["Accept"] = "application/vnd.github.v3.diff"
+    diff = _request(meta_url, diff_headers).decode("utf-8", "replace")
+    return meta, diff
+
+
+def build_prompt(meta: dict, diff: str, max_chars: int) -> str:
+    truncated = diff[:max_chars]
+    note = ""
+    if len(diff) > max_chars:
+        note = (f"\n\n[Diff truncated: showing {max_chars:,} of {len(diff):,} "
+                f"characters.]")
+
+    return f"""Review this pull request.
+
+Title: {meta.get('title')}
+Author: {(meta.get('user') or {}).get('login')}
+Branch: {(meta.get('head') or {}).get('ref')} -> {(meta.get('base') or {}).get('ref')}
+Stats: {meta.get('changed_files')} files, +{meta.get('additions')} / -{meta.get('deletions')}
+
+Description:
+{(meta.get('body') or '(none)')[:2000]}
+
+Return EXACTLY this Markdown structure, with no preamble and no code fence:
+
+{REVIEW_TEMPLATE}
+
+Diff:
+```diff
+{truncated}
+```{note}
+"""
+
+
+def call_claude(prompt: str, model: str, api_key: str) -> str:
+    payload = json.dumps({
+        "model": model,
+        "max_tokens": 1500,
+        "system": SYSTEM_PROMPT,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode()
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    raw = _request(API_URL, headers, payload, method="POST")
+    data = json.loads(raw)
+    blocks = data.get("content") or []
+    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    if not text:
+        sys.exit(f"claude-review: empty response from Claude: {data}")
+    return text + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="claude-review",
+                                     description="Review a GitHub PR with Claude.")
+    parser.add_argument("--pr", required=True, help="GitHub PR URL")
+    parser.add_argument("--out", help="Write the review here instead of stdout")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--max-diff-chars", type=int, default=60000)
+    parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN"))
+    parser.add_argument("--api-key", default=os.environ.get("ANTHROPIC_API_KEY"))
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Fetch the PR and build the prompt without calling Claude")
+    args = parser.parse_args()
+
+    owner, repo, number = parse_pr_url(args.pr)
+    try:
+        meta, diff = fetch_pr(owner, repo, number, args.token)
+    except urllib.error.HTTPError as exc:
+        sys.exit(f"claude-review: GitHub API error {exc.code}: {exc.reason}")
+
+    prompt = build_prompt(meta, diff, args.max_diff_chars)
+
+    if args.dry_run:
+        print(f"Fetched {owner}/{repo}#{number}: {len(diff):,} chars of diff, "
+              f"{meta.get('changed_files')} files.", file=sys.stderr)
+        print(prompt)
+        return 0
+
+    if not args.api_key:
+        sys.exit("claude-review: set ANTHROPIC_API_KEY (or run with --dry-run)")
+
+    try:
+        review = call_claude(prompt, args.model, args.api_key)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        sys.exit(f"claude-review: Claude API error {exc.code}: {detail}")
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as handle:
+            handle.write(review)
+        print(f"Wrote review to {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.write(review)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
