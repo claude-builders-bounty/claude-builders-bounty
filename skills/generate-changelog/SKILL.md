@@ -6,7 +6,7 @@ description: Generate a structured CHANGELOG.md section from a project's git his
 # Generate Changelog
 
 Build a [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style section
-from the commits since the last git tag and prepend it to `CHANGELOG.md`.
+from the commits since the last git tag and write it between markers in `CHANGELOG.md` (updating the section in place on re-runs).
 
 ## Quick start
 

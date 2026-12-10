@@ -11,6 +11,9 @@
 #     non-conventional subjects.
 #   * Prepends the new section to CHANGELOG.md (creating it with a
 #     Keep a Changelog header when missing) and prints it to stdout.
+#   * The section is wrapped in <!-- changelog:start --> / <!-- changelog:end -->
+#     markers, so re-running for the same version replaces the section in
+#     place instead of prepending a duplicate (idempotent re-runs).
 set -euo pipefail
 
 OUTPUT="CHANGELOG.md"
@@ -120,24 +123,37 @@ fi
 # ---- render the section ----------------------------------------------------
 SECTION_FILE="$(mktemp)"
 {
+  echo "<!-- changelog:start -->"
   echo "## [$VERSION] - $DATE"
   echo
   if [ ${#ADDED[@]} -gt 0 ];   then echo "### Added";   printf '%s\n' "${ADDED[@]}";   echo; fi
   if [ ${#FIXED[@]} -gt 0 ];   then echo "### Fixed";   printf '%s\n' "${FIXED[@]}";   echo; fi
   if [ ${#CHANGED[@]} -gt 0 ]; then echo "### Changed"; printf '%s\n' "${CHANGED[@]}"; echo; fi
   if [ ${#REMOVED[@]} -gt 0 ]; then echo "### Removed"; printf '%s\n' "${REMOVED[@]}"; echo; fi
+  echo "<!-- changelog:end -->"
 } > "$SECTION_FILE"
 
 # ---- write into the changelog file ----------------------------------------
 if [ -f "$OUTPUT" ]; then
   TMP="$(mktemp)"
-  # Insert the new section just before the first existing "## " heading,
-  # keeping the file header/intro intact; append if there is none.
-  awk -v sec="$SECTION_FILE" '
-    /^## / && !done { while ((getline line < sec) > 0) print line; done=1 }
-    { print }
-    END { if (!done) { while ((getline line < sec) > 0) print line } }
-  ' "$OUTPUT" > "$TMP"
+  if grep -q '<!-- changelog:start -->' "$OUTPUT" && grep -q '<!-- changelog:end -->' "$OUTPUT"; then
+    # A marked section already exists: replace it in place so a re-run
+    # for the same version updates instead of duplicating the section.
+    awk -v sec="$SECTION_FILE" '
+      /<!-- changelog:start -->/ && !done { while ((getline line < sec) > 0) print line; done=1; skip=1; next }
+      /<!-- changelog:end -->/ && skip { skip=0; next }
+      !skip { print }
+    ' "$OUTPUT" > "$TMP"
+  else
+    # No marked section yet: insert the new section just before the first
+    # existing "## " heading, keeping the file header/intro intact;
+    # append if there is none.
+    awk -v sec="$SECTION_FILE" '
+      /^## / && !done { while ((getline line < sec) > 0) print line; done=1 }
+      { print }
+      END { if (!done) { while ((getline line < sec) > 0) print line } }
+    ' "$OUTPUT" > "$TMP"
+  fi
   mv "$TMP" "$OUTPUT"
 else
   {

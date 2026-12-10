@@ -29,9 +29,10 @@ refactor!: drop support for Node 12
 chore: remove legacy XML exporter
 ```
 
-`bash changelog.sh` prepends:
+`bash changelog.sh` writes (between markers, updating in place on re-runs):
 
 ```markdown
+<!-- changelog:start -->
 ## [Unreleased] - 2026-11-20
 
 ### Added
@@ -49,6 +50,7 @@ chore: remove legacy XML exporter
 ### Removed
 
 - Remove legacy XML exporter
+<!-- changelog:end -->
 ```
 
 See `examples/sample-output.md` for a full generated `CHANGELOG.md` from a
