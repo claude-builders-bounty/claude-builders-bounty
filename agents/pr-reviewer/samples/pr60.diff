@@ -1,0 +1,257 @@
+diff --git a/apps/api/prisma/schema.prisma b/apps/api/prisma/schema.prisma
+index bbea8a6..07178c4 100644
+--- a/apps/api/prisma/schema.prisma
++++ b/apps/api/prisma/schema.prisma
+@@ -66,3 +66,19 @@ model Vote {
+   @@unique([pollId, idempotencyKey])
+   @@index([pollId])
+ }
++
++model ShortLink {
++  id        String   @id @default(cuid())
++  // The public handle. Unique by construction, so two writers can never both
++  // own the same code — that unique index IS the concurrency answer.
++  code      String   @unique
++  url       String
++  // Optional vanity handle. Nullable: most links have none. Unique, so a
++  // claimed alias is claimed exactly once.
++  alias     String?  @unique
++  createdAt DateTime @default(now())
++
++  // Dedupe identical URLs: the same URL always resolves to the same code,
++  // even when 20 requests arrive at once.
++  @@unique([url])
++}
+diff --git a/apps/api/src/app.ts b/apps/api/src/app.ts
+index 082e259..aeb5fd7 100644
+--- a/apps/api/src/app.ts
++++ b/apps/api/src/app.ts
+@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
+ import { Prisma } from '@prisma/client';
+ import { z } from 'zod';
+ import { prisma } from './db';
++import { registerShortlinkRoutes } from './shortlink';
+ 
+ /**
+  * OpenBuild Gallery API — the seed product is a "Poll" clone.
+@@ -196,6 +197,8 @@ export function buildApp(): FastifyInstance {
+     }
+   });
+ 
++  registerShortlinkRoutes(app);
++
+   // Uniform 400 for validation failures so the probe never sees a spurious 500.
+   app.setErrorHandler((err, req, reply) => {
+     if (err instanceof z.ZodError) {
+diff --git a/apps/api/src/shortlink.ts b/apps/api/src/shortlink.ts
+new file mode 100644
+index 0000000..a0cdca9
+--- /dev/null
++++ b/apps/api/src/shortlink.ts
+@@ -0,0 +1,107 @@
++import type { FastifyInstance } from 'fastify';
++import { Prisma } from '@prisma/client';
++import { z } from 'zod';
++import { randomBytes } from 'node:crypto';
++import { prisma } from './db';
++
++/**
++ * Shortlink clone.
++ *
++ * The invariant: 20 concurrent POST /shorten of the same URL (or the same
++ * alias) must produce exactly ONE stored link, every caller must get that same
++ * code back, and no caller may receive a 5xx.
++ *
++ * How that is guaranteed: there is no read-then-write check anywhere below.
++ * The database's unique constraints are the arbiter. A caller that loses the
++ * race gets P2002, and we answer with the winner's row. Insert-then-resolve
++ * beats check-then-insert under load, because check-then-insert has a window
++ * between the two statements where every other writer is invisible.
++ */
++
++const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
++
++/** Codes are non-enumerable: 8 chars from an alphabet without look-alikes. */
++function newCode(len = 8): string {
++  const bytes = randomBytes(len);
++  let out = '';
++  for (let i = 0; i < len; i += 1) out += ALPHABET[bytes[i] % ALPHABET.length];
++  return out;
++}
++
++const shortenBody = z.object({
++  url: z.string().url().max(2048),
++  // Alias rules are the same shape as the code alphabet, so an alias can never
++  // collide with a generated code by accident.
++  alias: z
++    .string()
++    .min(3)
++    .max(32)
++    .regex(/^[A-Za-z0-9_-]+$/)
++    .optional(),
++});
++
++type LinkRow = { code: string; url: string; alias: string | null; createdAt: Date };
++
++function toDto(link: LinkRow) {
++  return {
++    code: link.code,
++    url: link.url,
++    alias: link.alias,
++    shortUrl: `/${link.code}`,
++    createdAt: link.createdAt,
++  };
++}
++
++function isUniqueViolation(e: unknown): e is Prisma.PrismaClientKnownRequestError {
++  return e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
++}
++
++export function registerShortlinkRoutes(app: FastifyInstance): void {
++  app.post('/shorten', async (req, reply) => {
++    const parsed = shortenBody.safeParse(req.body);
++    if (!parsed.success) {
++      return reply.code(400).send({ error: 'validation_error', details: parsed.error.flatten() });
++    }
++    const { url, alias } = parsed.data;
++
++    try {
++      const created = await prisma.shortLink.create({
++        data: { code: alias ?? newCode(), url, alias: alias ?? null },
++      });
++      req.log.info({ event: 'shortlink.created', code: created.code, url }, 'shortlink created');
++      return reply.code(201).send(toDto(created));
++    } catch (e) {
++      if (!isUniqueViolation(e)) throw e;
++
++      // Lost the race. Two indexes can fire here:
++      //   - ShortLink_url_key    -> this URL already has a code; return it
++      //   - ShortLink_alias_key  -> someone claimed this alias; return theirs
++      const existing = alias
++        ? await prisma.shortLink.findFirst({ where: { OR: [{ alias }, { url }] } })
++        : await prisma.shortLink.findUnique({ where: { url } });
++
++      if (!existing) {
++        // The winner was deleted between our insert and our lookup. Ask the
++        // client to retry rather than pretending the link exists.
++        req.log.warn({ event: 'shortlink.race_lost_no_row', url, alias }, 'unique violation but no row');
++        return reply.code(409).send({ error: 'conflict_retry' });
++      }
++
++      req.log.info(
++        { event: 'shortlink.deduped', code: existing.code, url, alias },
++        'concurrent shorten resolved to existing code',
++      );
++      return reply.code(200).send(toDto(existing));
++    }
++  });
++
++  // The code charset is constrained in the route instead of in a guard, so this
++  // route cannot swallow /clones/... or /polls/... requests.
++  app.get('/:code([A-Za-z0-9_-]{3,32})', async (req, reply) => {
++    const { code } = req.params as { code: string };
++    const link = await prisma.shortLink.findUnique({ where: { code } });
++    if (!link) return reply.code(404).send({ error: 'not_found' });
++    req.log.info({ event: 'shortlink.redirect', code }, 'shortlink redirect');
++    return reply.redirect(link.url, 302);
++  });
++}
+diff --git a/apps/api/test/shortlink.test.ts b/apps/api/test/shortlink.test.ts
+new file mode 100644
+index 0000000..565082f
+--- /dev/null
++++ b/apps/api/test/shortlink.test.ts
+@@ -0,0 +1,93 @@
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
++import type { FastifyInstance } from 'fastify';
++import { buildApp } from '../src/app';
++import { prisma } from '../src/db';
++
++let app: FastifyInstance;
++
++beforeAll(async () => {
++  app = buildApp();
++  await app.ready();
++});
++
++afterAll(async () => {
++  await app.close();
++  await prisma.$disconnect();
++});
++
++beforeEach(async () => {
++  await prisma.shortLink.deleteMany({});
++});
++
++function shorten(payload: Record<string, unknown>) {
++  return app.inject({ method: 'POST', url: '/shorten', payload });
++}
++
++describe('shortlink — basic behaviour', () => {
++  it('creates a link and redirects on GET', async () => {
++    const res = await shorten({ url: 'https://example.com/target' });
++    expect(res.statusCode).toBe(201);
++    const body = res.json();
++    expect(body.code).toMatch(/^[A-Za-z0-9_-]{3,32}$/);
++
++    const follow = await app.inject({ method: 'GET', url: `/${body.code}` });
++    expect(follow.statusCode).toBe(302);
++    expect(follow.headers.location).toBe('https://example.com/target');
++  });
++
++  it('404s on an unknown code', async () => {
++    const res = await app.inject({ method: 'GET', url: '/zzzzzzzz' });
++    expect(res.statusCode).toBe(404);
++  });
++
++  it('rejects a non-URL payload with 400, never 500', async () => {
++    const res = await shorten({ url: 'not-a-url' });
++    expect(res.statusCode).toBe(400);
++    expect(res.json()).toMatchObject({ error: 'validation_error' });
++  });
++});
++
++describe('shortlink — the invariant', () => {
++  it('20 concurrent /shorten of the same URL yield exactly one code, zero 5xx', async () => {
++    const url = 'https://example.com/same';
++    const results = await Promise.all(Array.from({ length: 20 }, () => shorten({ url })));
++
++    // The gate: no 5xx under contention.
++    const serverErrors = results.filter((r) => r.statusCode >= 500);
++    expect(serverErrors).toHaveLength(0);
++    expect(results.every((r) => r.statusCode === 201 || r.statusCode === 200)).toBe(true);
++
++    // Exactly one code wins; every caller sees it.
++    const codes = new Set(results.map((r) => r.json().code));
++    expect(codes.size).toBe(1);
++
++    const rows = await prisma.shortLink.findMany({ where: { url } });
++    expect(rows).toHaveLength(1);
++    expect(rows[0].code).toBe([...codes][0]);
++  });
++
++  it('20 concurrent /shorten with the same alias resolve to that alias', async () => {
++    const alias = 'my-alias';
++    const url = 'https://example.com/aliased';
++    const results = await Promise.all(
++      Array.from({ length: 20 }, () => shorten({ url, alias })),
++    );
++
++    expect(results.filter((r) => r.statusCode >= 500)).toHaveLength(0);
++    const codes = new Set(results.map((r) => r.json().code));
++    expect(codes.size).toBe(1);
++    expect([...codes][0]).toBe(alias);
++  });
++
++  it('a second URL with a taken alias does not create a duplicate alias', async () => {
++    const first = await shorten({ url: 'https://example.com/one', alias: 'shared' });
++    expect(first.statusCode).toBe(201);
++
++    const second = await shorten({ url: 'https://example.com/two', alias: 'shared' });
++    expect(second.statusCode).toBe(200);
++    expect(second.json().code).toBe('shared');
++
++    const rows = await prisma.shortLink.findMany({ where: { alias: 'shared' } });
++    expect(rows).toHaveLength(1);
++  });
++});
