@@ -27,6 +27,56 @@ Pin these ranges. Upgrading a major is its own PR with the lockfile committed.
 
 One driver, one ORM decision, one router. Two of anything = two sets of bugs.
 
+### Why `typescript` 5.9 and not 7
+
+`next build` does not bring its own type checker for this project: it loads
+`next.config.ts` and reads the tsconfig through TypeScript's **JavaScript
+compiler API** (`ts.sys`, `ts.createProgram`). TypeScript 7 is the native (Go)
+compiler — its npm package is a thin wrapper that no longer exposes that API
+(`typeof require('typescript').sys === 'undefined'`). The failure lands before
+any of your code is read:
+
+```
+⨯ Failed to load next.config.ts, see more info here https://nextjs.org/docs/messages/next-config-error
+
+> Build error occurred
+[TypeError: Cannot read properties of undefined (reading 'fileExists')]
+```
+
+Exit code 1, with nothing in the config to fix. 5.9.x is the last line that
+still ships the JS API Next 15 calls, which is why the range above is `5.9.x`.
+
+That matters at install time too: `npm i -D typescript` in a package that does
+not already depend on TypeScript resolves `latest` — currently 7.x — so the
+command that looks the most versionless is the one that picks the wrong major.
+
+```
+npm i -D typescript@5.9     # what you want
+npm i -D typescript         # today: 7.x, and `next build` exits 1
+```
+
+### `next-env.d.ts` and the `types` array
+
+`next dev` / `next build` write `next-env.d.ts` (git-ignored) and `include`
+keeps it in the program; that file is what pulls in `next` and
+`next/image-types/global`, and `@types/react` usually arrives through the
+`import` every component already has. The JSX intrinsics
+(`JSX.IntrinsicElements`) live in `@types/react`, so they go missing exactly
+when nothing in the program reaches it.
+
+A `"types": [...]` array is not additive: it replaces the automatic `@types/*`
+inclusion with precisely the packages you name. Name `node` alone and a `.tsx`
+whose JSX imports nothing from React reports one error per element:
+
+```
+components/thing.tsx(4,10): error TS7026: JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.
+```
+
+The default — no `types` key at all — is the correct one for this stack. If
+some tool forces the key to exist, name all three:
+`"types": ["node", "react", "react-dom"]`, and keep `next-env.d.ts` in
+`include`.
+
 ---
 
 ## 2. Folder structure
