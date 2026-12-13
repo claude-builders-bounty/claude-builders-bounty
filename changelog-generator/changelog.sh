@@ -99,10 +99,15 @@ categorize() {
 }
 
 # Collect commits. Use a NUL-safe separator so subjects with | survive.
-if [[ "$RANGE" == "HEAD" ]]; then
-  COMMITS="$(git log --pretty=format:'%s%x1f%h' HEAD)"
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  if [[ "$RANGE" == "HEAD" ]]; then
+    COMMITS="$(git log --pretty=format:'%s%x1f%h' HEAD)"
+  else
+    COMMITS="$(git log --pretty=format:'%s%x1f%h' "$RANGE")"
+  fi
 else
-  COMMITS="$(git log --pretty=format:'%s%x1f%h' "$RANGE")"
+  # Empty repository: no commits yet.
+  COMMITS=""
 fi
 
 if [[ -z "$COMMITS" ]]; then
