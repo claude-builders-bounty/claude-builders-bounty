@@ -1,0 +1,163 @@
+Ho letto lo stato reale del repo: `migrations/0001_init.sql`, `lib/db/queries/projects.ts`, `lib/db/index.ts`, `scripts/migrate.mjs`, `scripts/seed.mjs` e `tests/migrate.test.ts`. Questi sono i passi, in ordine. **Non ho creato nessun file.**
+
+## Prima: 4 punti in cui il repo non segue CLAUDE.md
+
+1. **`npm run db:reset` non lancia il seed.** Esegue solo `migrate.mjs --reset`, mentre §2 e §12 dicono che fa anche il seed. Per la verifica bisogna lanciare a parte `npm run db:seed`.
+2. **La foreign key di `projects` non segue §4.** Usa `owner_email REFERENCES users(email)` invece di `<table>_id`. Per `invoices` seguo la regola (`user_id` → `users(id)`) e non copio quel modello.
+3. **Il test delle migrazioni sta in `tests/`.** §3 vuole i test accanto al file che testano. Non lo sposto, ma questo test **va aggiornato**: si aspetta esattamente 2 tabelle e 1 sola migrazione, quindi con `invoices` fallisce.
+4. **Manca `vitest.config.ts`.** Le funzioni di query usano il `db` singleton, che legge `DATABASE_PATH`. Per testarle su `:memory:` (§10) serve questa config.
+
+## Passo 1: la migrazione `migrations/0002_create_invoices.sql`
+
+Il file è nuovo e aggiunge solo cose (§5). Non tocco `0001`.
+
+```sql
+-- 0002_create_invoices.sql — invoices table (additive, CLAUDE.md §5).
+
+CREATE TABLE invoices (
+  id           TEXT PRIMARY KEY,                         -- crypto.randomUUID()
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  number       TEXT NOT NULL UNIQUE,                     -- e.g. INV-2026-0001
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  currency     TEXT NOT NULL DEFAULT 'EUR' CHECK (length(currency) = 3),
+  status       TEXT NOT NULL DEFAULT 'draft'
+               CHECK (status IN ('draft', 'open', 'paid', 'void')),
+  issued_at    TEXT NOT NULL,                            -- ISO-8601 UTC
+  due_at       TEXT NOT NULL,
+  paid_at      TEXT,                                     -- NULL until paid
+  created_at   TEXT NOT NULL
+);
+
+CREATE INDEX idx_invoices_user_id ON invoices (user_id);
+CREATE INDEX idx_invoices_status  ON invoices (status);
+```
+
+Scelte fatte:
+- **Importi come `INTEGER` in centesimi**, mai `REAL`.
+- **Date come `TEXT` ISO UTC.**
+- **`ON DELETE RESTRICT`, non `CASCADE`.** Una fattura è un documento contabile: cancellare l'utente non deve cancellarla senza che nessuno lo noti.
+
+## Passo 2: le query in `lib/db/queries/invoices.ts`
+
+Tutto l'SQL della tabella va qui. Il tipo della riga sta nello stesso file (§6).
+
+```ts
+import { db } from "../index";
+
+export type InvoiceStatus = "draft" | "open" | "paid" | "void";
+
+export interface InvoiceRow {
+  id: string;
+  user_id: string;
+  number: string;
+  amount_cents: number;
+  currency: string;
+  status: InvoiceStatus;
+  issued_at: string;
+  due_at: string;
+  paid_at: string | null;
+  created_at: string;
+}
+
+const COLUMNS =
+  "id, user_id, number, amount_cents, currency, status, issued_at, due_at, paid_at, created_at";
+
+export function getInvoiceById(id: string): InvoiceRow | undefined {
+  return db.prepare(`SELECT ${COLUMNS} FROM invoices WHERE id = ?`).get(id) as
+    | InvoiceRow
+    | undefined;
+}
+
+export function listInvoicesByUser(userId: string): InvoiceRow[] {
+  return db
+    .prepare(`SELECT ${COLUMNS} FROM invoices WHERE user_id = ? ORDER BY issued_at DESC`)
+    .all(userId) as InvoiceRow[];
+}
+
+export function createInvoice(input: {
+  id: string;
+  userId: string;
+  number: string;
+  amountCents: number;
+  currency: string;
+  issuedAt: string;
+  dueAt: string;
+  createdAt: string;
+}): InvoiceRow {
+  db.prepare(
+    `INSERT INTO invoices (id, user_id, number, amount_cents, currency, issued_at, due_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(input.id, input.userId, input.number, input.amountCents, input.currency,
+        input.issuedAt, input.dueAt, input.createdAt);
+  return getInvoiceById(input.id)!;
+}
+
+export function markInvoicePaid(id: string, paidAt: string): boolean {
+  const result = db
+    .prepare("UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'open'")
+    .run(paidAt, id);
+  return result.changes === 1;
+}
+```
+
+`${COLUMNS}` è una stringa fissa scritta nel codice, non un input dell'utente. È il solo caso che §5 permette.
+
+## Passo 3: la config dei test, `vitest.config.ts` (nuovo)
+
+```ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: { env: { DATABASE_PATH: ":memory:" } },
+});
+```
+
+Qui `export default` è obbligatorio: Vitest lo richiede per il file di config.
+
+## Passo 4: i test delle query, `lib/db/queries/invoices.test.ts` (nuovo)
+
+Il file sta accanto a `invoices.ts`. Prima di ogni test:
+- applica le migrazioni vere con `applyMigrations(db, join(process.cwd(), "migrations"))`;
+- svuota `invoices` e `users`;
+- inserisce un utente di prova.
+
+Cosa verifica:
+- `createInvoice` e poi `getInvoiceById` restituiscono la riga, con `status = 'draft'` e `paid_at = null`.
+- `listInvoicesByUser` ordina per `issued_at` decrescente.
+- `markInvoicePaid` restituisce `false` su una fattura `draft` e `true` su una `open`.
+- Inserire un `user_id` inesistente genera un errore (le foreign key sono attive).
+- Un `number` duplicato genera un errore (`UNIQUE`).
+- `amount_cents` negativo e uno `status` non valido generano un errore (`CHECK`).
+
+## Passo 5: aggiornare `tests/migrate.test.ts`
+
+- Nell'elenco atteso delle tabelle aggiungere `"invoices"`: `["_migrations", "invoices", "projects", "users"]`.
+- Il test di `_migrations` deve aspettarsi `toHaveLength(2)`, con `rows[1].name === "0002_create_invoices.sql"`. Meglio ancora: ordinare per nome nella query.
+
+## Passo 6: aggiungere un dato demo in `scripts/seed.mjs`
+
+Aggiungere un insert idempotente con `ON CONFLICT (id) DO UPDATE`, come quelli già presenti. Per esempio la fattura `i-demo`:
+- utente `u-demo`, numero `INV-DEMO-0001`;
+- `amount_cents: 4900`, `currency: 'EUR'`, `status: 'open'`;
+- `due_at` a 30 giorni da `now`.
+
+## Passo 7 (solo se serve una UI): la cartella `app/dashboard/invoices/`
+
+| File | Contenuto |
+| --- | --- |
+| `schema.ts` | `createInvoiceSchema` con zod: `amountCents` intero `>= 0`, `currency` di 3 lettere, date ISO |
+| `actions.ts` | `"use server"`; `createInvoice` e `markInvoicePaid`. Prima istruzione: `schema.safeParse`. Restituiscono `ActionResult` e chiamano solo le funzioni di `lib/db/queries/invoices.ts` |
+| `page.tsx` | Server Component che chiama direttamente `listInvoicesByUser`, senza `fetch("/api/...")` |
+| `invoice-row.tsx` | Componente `InvoiceRow` con export nominato e senza accesso al DB. Formatta i centesimi con `Intl.NumberFormat` |
+
+Se le fatture arrivano da fuori (per esempio un webhook Stripe), va aggiunto anche `app/api/webhooks/stripe/route.ts`. Deve fare solo il parse con zod e poi chiamare le stesse funzioni in `lib/` (§7).
+
+## Passo 8: verifica (§12)
+
+```bash
+npm run typecheck && npm run lint && npm test
+npm run build
+npm run db:reset && npm run db:seed   # db:seed a parte, vedi il punto 1 in alto
+```
+
+Il task è finito solo quando tutti questi comandi passano, senza `any` nuovi, senza `console.log` nel codice dell'app e senza file `.db` committati.
