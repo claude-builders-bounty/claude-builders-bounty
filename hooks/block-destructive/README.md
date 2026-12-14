@@ -41,16 +41,20 @@ Text that **is** executed is analysed recursively:
 macOS / Linux:
 
 ```bash
-cp block_destructive.py ~/.claude/hooks/
+mkdir -p ~/.claude/hooks && cp block_destructive.py ~/.claude/hooks/
 python3 ~/.claude/hooks/block_destructive.py --install
 ```
 
 Windows (PowerShell):
 
 ```powershell
-Copy-Item block_destructive.py $HOME\.claude\hooks\
-python $HOME\.claude\hooks\block_destructive.py --install
+New-Item -ItemType Directory -Force -Path "$HOME\.claude\hooks" | Out-Null; Copy-Item block_destructive.py "$HOME\.claude\hooks\"
+python "$HOME\.claude\hooks\block_destructive.py" --install
 ```
+
+Both steps work on an empty home directory: the first command creates
+`~/.claude/hooks/` when it does not exist yet, and `--install` creates the
+settings directory on its own.
 
 `--install` registers the hook in `~/.claude/settings.json` under
 `hooks.PreToolUse` with the matcher `Bash|PowerShell`. It is idempotent, keeps
@@ -78,7 +82,7 @@ restart it if the hook does not fire. You can verify the registration with
   JSON line (timestamp, attempted command, project path, plus tool/session):
 
 ```json
-{"timestamp": "2026-12-14T10:30:00+01:00", "hook": "block-destructive", "tool": "Bash", "shell": "bash", "cwd": "/home/stefano/myproject", "session_id": "abc123", "command": "rm -rf /tmp/x", "reasons": ["rm_recursive_force"]}
+{"timestamp": "2026-12-14T10:30:00+01:00", "hook": "block-destructive", "event": "blocked", "tool": "Bash", "shell": "bash", "cwd": "/home/stefano/myproject", "project_path": "/home/stefano/myproject", "session_id": "abc123", "command": "rm -rf /tmp/x", "reasons": ["rm_recursive_force"]}
 ```
 
 Override the log location with `BLOCK_DESTRUCTIVE_LOG=/path/to/file`.
@@ -104,20 +108,58 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 104 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 153 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
 cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
-`eval`, `xargs`, `docker exec`, heredocs), the hook protocol end-to-end (stdin
-JSON, exit codes, stderr message, structured log, JSON output mode), the
-escape hatch, and `--install` idempotency.
+`eval`, `xargs`, `docker exec`, heredocs), multiline commands (the C1
+regression: a plain newline must never disable the check), SQL comments and
+quoted literals, `git push -o` option values, PowerShell script blocks and
+`-Recurse:$true` switches, the hook protocol end-to-end (stdin JSON, exit
+codes, stderr message, structured log, JSON output mode), protocol-error and
+internal-error logging, UTF-8 commands, concurrent logging, the escape hatch,
+`--install` idempotency and a clean-home installation.
+
+## Design decisions and failure modes
+
+- **Fail open on internal errors — but never silently.** If the parser ever
+  raises on unexpected input, the call is allowed (a hook bug must not break
+  everyday work), but the anomaly is reported on stderr AND appended to the
+  log as an `internal_error` event. Multiline commands are covered by
+  regression tests precisely so this path stays rare.
+- **Fail closed on protocol errors.** Input that is not valid JSON (or not a
+  JSON object) exits 2 and is logged as a `protocol_error` event; the raw
+  stdin is never stored.
+- **Simulation flags do not bypass the block.** `git push --dry-run --force`
+  and `Remove-Item ... -Force -WhatIf` are still blocked: the choice is
+  deliberately conservative — a blocked dry-run costs nothing, and `-WhatIf`
+  does not guarantee the absence of side effects inside script blocks.
+- **Log privacy.** The log stores full commands and can be sensitive, so on
+  POSIX it is created with mode `0600` (an existing file keeps its
+  permissions). Concurrent hook processes serialise their appends with an
+  advisory lock (`fcntl.flock` / `msvcrt.locking`), so simultaneous blocks
+  cannot lose or interleave entries. Every line carries `project_path`
+  (`CLAUDE_PROJECT_DIR`, falling back to the event `cwd`) plus `cwd`,
+  timestamp, tool, session and reasons.
+- **UTF-8 everywhere.** stdin/stdout/stderr are forced to UTF-8 (with
+  replacement on errors), because Windows pipes default to the locale code
+  page while Claude Code always speaks UTF-8; the hook behaves the same
+  regardless of the shell that launches it.
+- **`-f` is a documented extension.** The issue asks for `git push --force`;
+  the short `-f` / `-uf` clusters and the `-o`/`-P` push-option values are
+  handled as described above.
 
 ## Known limitations (deliberate, conservative choices)
 
-- SQL patterns are only checked when the command runs through a known DB
-  client; `python -c "... DROP TABLE ..."` or an unlisted client are out of
-  scope. Extend `DB_CLIENTS` in the script to add more.
+- SQL patterns are checked when the command runs through a known DB client
+  (extend `DB_CLIENTS` in the script to add more) or as a bare statement
+  typed straight into the shell (`drop table x`, `delete from t`); SQL hidden
+  in files, scripts, or piped into unlisted clients is out of scope.
+- SQL `WHERE` detection ignores comments and quoted literals: a `WHERE`
+  inside `-- ...`, `# ...`, `/* ... */` or `'...'` does not count as a real
+  clause, and destructive words inside a quoted literal are not treated as
+  executed SQL.
 - Deletions indirected through pipes (`ls -R | xargs rm`) are not tracked
   across pipeline segments.
 - `git push --force-with-lease` and refspec force (`git push origin +main`)
