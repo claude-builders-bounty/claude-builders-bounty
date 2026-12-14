@@ -1021,30 +1021,36 @@ def analyze_command(command, dialect):
 REASON_INFO = {
     "rm_recursive_force": (
         'rm with recursive and force flags (the "rm -rf" pattern)',
-        "Review what you are about to delete first (ls, or rm -r without -f), "
-        "or run the deletion yourself in your own terminal.",
+        "Check what would be deleted first (e.g. ls). If the deletion is "
+        "really intended, the user should run it in their own terminal; "
+        "do not retry it through Claude Code.",
     ),
     "ps_remove_item_recursive_force": (
         "Remove-Item -Recurse -Force deletes a whole tree with no confirmation",
-        "Review the path first, or drop -Force to be prompted for confirmation.",
+        "Check the path first. If the deletion is really intended, the user "
+        "should run it in their own terminal; do not retry it through "
+        "Claude Code.",
     ),
     "git_force_push": (
         "git push --force / -f overwrites the remote history",
-        "Use git push --force-with-lease instead, or push to a new branch.",
+        "Use git push --force-with-lease (the safe alternative), or push "
+        "to a new branch; do not retry the force push through Claude Code.",
     ),
     "sql_drop_table": (
         "DROP TABLE destroys an entire table",
-        "Double-check the table name; prefer a backup or a migration first.",
+        "Double-check the table name; prefer a backup or a migration. If "
+        "really intended, the user should run it in their own terminal.",
     ),
     "sql_truncate": (
         "TRUNCATE empties an entire table",
-        "Double-check the table; consider DELETE with a WHERE clause, "
-        "or take a backup first.",
+        "Double-check the table and take a backup first. If really "
+        "intended, the user should run it in their own terminal.",
     ),
     "sql_delete_without_where": (
         "DELETE FROM without a WHERE clause deletes every row of the table",
-        "Add a WHERE clause to limit the rows, or wrap it in a transaction "
-        "you can roll back.",
+        "Limit the rows with a WHERE clause (wrapped in a transaction you "
+        "can roll back), or have the user run it in their own terminal; "
+        "do not retry the unbounded DELETE through Claude Code.",
     ),
 }
 
@@ -1065,9 +1071,10 @@ def build_block_message(reasons, command, tool_name, dialect):
     lines.append("Command (%s): %s" % (tool_name or dialect, command))
     lines.append("")
     lines.append(
-        "The command was NOT executed. If this is really what you want to do, "
-        "run it yourself in your own terminal outside Claude Code; "
-        "otherwise adjust the command (see the hints above) and retry."
+        "The command was NOT executed. Do not retry the destructive "
+        "operation through Claude Code: if it is really what the user wants, "
+        "the user should run it explicitly in their own terminal. Otherwise "
+        "adjust to a safe, non-destructive command (see the hints above)."
     )
     return "\n".join(lines)
 

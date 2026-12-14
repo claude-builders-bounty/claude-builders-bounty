@@ -77,7 +77,9 @@ restart it if the hook does not fire. You can verify the registration with
 - the tool call is cancelled (the hook exits with code 2, per the
   [Claude Code hooks documentation](https://code.claude.com/docs/en/hooks));
 - Claude receives a clear message with the reason(s), a hint for each, and the
-  full command, so it can adjust and retry safely;
+  full command, plus an explicit instruction NOT to retry the destructive
+  operation through Claude Code (if it is really intended, the user should
+  run it in their own terminal);
 - the attempt is appended to `~/.claude/hooks/blocked.log` as one structured
   JSON line (timestamp, attempted command, project path, plus tool/session):
 
@@ -108,7 +110,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 153 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 154 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap

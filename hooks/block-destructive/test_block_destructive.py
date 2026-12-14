@@ -805,6 +805,15 @@ class TestProtocolAndLogging(unittest.TestCase):
             entry = json.loads(log_file.read_text(encoding="utf-8").strip())
             self.assertEqual(entry["event"], "protocol_error")
 
+    def test_block_message_discourages_retry_through_claude(self):
+        proc = run_hook_process("rm -rf /tmp/x")
+        self.assertEqual(proc.returncode, 2)
+        # the message must not invite Claude to retry the destructive
+        # operation; it points to the user's own terminal instead
+        self.assertIn("Do not retry the destructive", proc.stderr)
+        self.assertIn("own terminal", proc.stderr)
+        self.assertNotIn("and retry.", proc.stderr)
+
     def test_log_entry_has_project_path_with_cwd_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "blocked.log"
