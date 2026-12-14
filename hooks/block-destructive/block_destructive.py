@@ -573,17 +573,57 @@ def tokenize(command, dialect):
 # analysis
 # --------------------------------------------------------------------------
 
+# PowerShell script blocks that ARE invoked with their block argument: a
+# `{ ... }` after one of these cmdlets/aliases runs, so its words are
+# analysed as commands. `Write-Output { ... }` / `$x = { ... }` blocks are
+# data and must NOT be analysed (re-review R4 false positives).
+PS_BLOCK_INVOKERS = {"where-object", "foreach-object", "where",
+                     "group-object", "?", "%"}
+
+# Tokens after which a `{` opens a command-position script block
+# (if/foreach/switch bodies, `& { ... }`, pipelines, line starts).
+PS_BLOCK_OPEN_OPS = {")", "{", "&", "|", "||", "&&", ";"}
+
+
+def _ps_brace_command_position(prev):
+    """True when a `{` token right after `prev` opens a script block that
+    PowerShell will execute (control keyword or invoking cmdlet before it,
+    after `)`, after `&`/pipeline operators, or at a line start)."""
+    if prev is None:
+        return False
+    if isinstance(prev, Word):
+        low = prev.text.lower()
+        return low in CONTROL_WORDS or low in PS_BLOCK_INVOKERS
+    if not isinstance(prev, tuple) or not prev:
+        return False
+    kind = prev[0]
+    value = prev[1] if len(prev) > 1 else None
+    if kind == NL:
+        return True
+    return kind == OP and value in PS_BLOCK_OPEN_OPS
+
+
 def split_segments(tokens, split_braces=False):
     """Split a token list into simple-command segments (word lists).
     Segments are separated by newlines and by ; | || && &. Other operators
     (parentheses, redirections, commas) are ignored for our purposes.
-    With split_braces=True (PowerShell), { } script-block braces also
-    separate segments, so a command inside `if (...) { ... }` or
-    `foreach (...) { ... }` is analysed on its own."""
+    With split_braces=True (PowerShell), a `{` that opens a command-position
+    script block (after if/foreach/switch, after `&`, ...) also separates,
+    and the matching `}` closes it; the words inside are analysed as
+    commands. Braces that are argument values (`Write-Output { ... }`,
+    `$x = { ... }`) or expression contents (`Remove-Item -Path ({ "demo"
+    }.Invoke()) -Recurse -Force`) do NOT separate: their words are data
+    (re-review R4), while the flags of the command around an expression
+    stay with it."""
     segments = [[]]
+    brace_depth = 0
+    skip_depth = 0  # > 0 while inside a non-command { ... } data block
+    prev = None
     for token in tokens:
         if isinstance(token, Word):
-            segments[-1].append(token)
+            if skip_depth == 0:
+                segments[-1].append(token)
+            prev = token
             continue
         # Newline tokens are one-element tuples ((NL,)); operator tokens
         # are (OP, value). Never unpack blindly: a malformed or unexpected
@@ -593,10 +633,30 @@ def split_segments(tokens, split_braces=False):
             continue
         kind = token[0]
         value = token[1] if len(token) > 1 else None
-        if (kind == NL or (kind == OP and value in SEGMENT_BREAK_OPS)
-                or (split_braces and kind == OP and value in ("{", "}"))):
+        if split_braces and kind == OP and value == "{":
+            if _ps_brace_command_position(prev):
+                brace_depth += 1
+                if segments[-1]:
+                    segments.append([])
+            else:
+                skip_depth += 1
+            prev = token
+            continue
+        if split_braces and kind == OP and value == "}":
+            if skip_depth > 0:
+                skip_depth -= 1
+            elif brace_depth > 0:
+                brace_depth -= 1
+                if segments[-1]:
+                    segments.append([])
+            # a `}` that closes nothing is ordinary expression text: no
+            # separation, its surrounding words stay in one segment
+            prev = token
+            continue
+        if kind == NL or (kind == OP and value in SEGMENT_BREAK_OPS):
             if segments[-1]:
                 segments.append([])
+        prev = token
     return [segment for segment in segments if segment]
 
 
@@ -609,6 +669,24 @@ def resolve_executable(words):
     while i < n:
         text = words[i].text
         low = text.lower()
+        if low in ("for", "select"):
+            # `for VAR in LIST; do CMD; done` / `select N in LIST; do ...`:
+            # the loop variable and the list words are data, never the
+            # executable (re-review R4: `for rm in -rf; do ...` used to
+            # report the loop variable as the command).
+            i += 1
+            if i < n:
+                i += 1  # the loop variable name
+            while i < n and words[i].text.lower() != "in":
+                i += 1
+            if i >= n:
+                return None, None
+            i += 1  # past `in`
+            while i < n and words[i].text.lower() != "do":
+                i += 1
+            if i >= n:
+                return None, None  # no `do` body in this segment
+            continue
         if low in CONTROL_WORDS:
             i += 1
             continue
@@ -707,14 +785,18 @@ def git_force_push(words, exe_index):
         break
     if push_index is None:
         return False
-    # Options of `git push` whose value may contain arbitrary letters and
-    # must NOT be read as a force flag (regression: `-ofoo` used to be
-    # reported as force because the cluster merely contained an "f").
+    # Options of `git push` that consume a value. Per the git CLI syntax
+    # (https://git-scm.com/docs/gitcli) the attached form `-oVALUE` takes
+    # the whole rest of the word as its value - dashes included, so
+    # `-o-ci` and `-o-foo` are values and the flags after them are still
+    # seen (re-review R3: the value used to be truncated at the first
+    # internal dash, which made the following --force/-f disappear).
+    # `-P` is NOT a git push option and gets no special treatment.
     i = push_index + 1
     n_after = len(after)
     while i < n_after:
         text = after[i].text
-        if text in ("-o", "-P", "--push-option", "--receive-pack"):
+        if text in ("-o", "--push-option", "--receive-pack"):
             i += 2  # the option consumes the next word as its value
             continue
         if text == "--force":
@@ -724,17 +806,13 @@ def git_force_push(words, exe_index):
             continue
         if text.startswith("-") and text != "-":
             body = text[1:]
-            if "-" in body:
-                body = body.split("-", 1)[0]
             j = 0
             while j < len(body):
                 ch = body[j]
-                if ch == "o" or ch == "P":
+                if ch == "o":
                     if j == len(body) - 1:
-                        i += 1  # trailing value-taking letter: next word is
-                                # the option value, skip it
-                        break
-                    # letters after o/P belong to the option value
+                        i += 1  # trailing -o: the next word is its value
+                    # otherwise the rest of the word is the attached value
                     break
                 if ch == "f":
                     return True
@@ -751,18 +829,25 @@ DELETE_FROM_RE = re.compile(r"\bdelete\s+from\b", re.IGNORECASE)
 WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
 
 # Executables that are themselves a bare SQL statement typed into the shell.
-BARE_SQL_EXES = {"drop", "truncate", "delete"}
+BARE_SQL_EXES = {"drop", "delete"}  # `truncate` has its own coreutils-aware branch
 
 
-def _sql_clean(text):
+DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _sql_clean(text, hash_comment=True, dollar_quote=False):
     """Remove SQL string literals, quoted identifiers and comments from a
     chunk of SQL text, so that dangerous-looking text inside them is not
     executed SQL and, conversely, a WHERE hidden in a comment does not
     count as a real WHERE clause.
 
-      '...' (with '' escapes) and "..."  -> replaced by a neutral placeholder
-      -- ... and # ...                    -> line comments removed
-      /* ... */                           -> block comments removed
+      '...' (with '' escapes) and "..."   -> neutral placeholder
+      -- ... and /* ... */                -> comments removed
+      # ...                               -> line comment only when
+                                             hash_comment (MySQL family);
+                                             in PostgreSQL `#` is XOR
+      $tag$ ... $tag$                     -> string when dollar_quote
+                                             (PostgreSQL dollar quoting)
     """
     out = []
     i = 0
@@ -787,6 +872,15 @@ def _sql_clean(text):
             out.append(' "" ')
             i = j + 1
             continue
+        if dollar_quote and c == "$":
+            match = DOLLAR_TAG_RE.match(text, i)
+            if match:
+                tag = match.group(0)
+                end = text.find(tag, i + len(tag))
+                if end != -1:
+                    out.append(" '' ")
+                    i = end + len(tag)
+                    continue
         if text[i:i + 2] in ("--", "/*"):
             if text[i:i + 2] == "--":
                 j = text.find("\n", i)
@@ -796,7 +890,7 @@ def _sql_clean(text):
             i = n if j == -1 else j
             out.append(" ")
             continue
-        if c == "#":
+        if c == "#" and hash_comment:
             j = text.find("\n", i)
             i = n if j == -1 else j
             out.append(" ")
@@ -806,52 +900,155 @@ def _sql_clean(text):
     return "".join(out)
 
 
-def _sql_reasons_in_text(text):
+MYSQL_FAMILY = {"mysql", "mysqlsh", "mariadb"}
+POSTGRES_FAMILY = {"psql"}
+
+
+def _sql_client_flags(exe_name):
+    """(hash_comment, dollar_quote) for the SQL dialect of a client:
+    `#` is a line comment in the MySQL family but the XOR operator in
+    PostgreSQL; dollar quoting ($tag$...$tag$) is PostgreSQL-only
+    (re-review R2)."""
+    low = (exe_name or "").lower()
+    hash_comment = low in MYSQL_FAMILY
+    dollar_quote = low in POSTGRES_FAMILY
+    return hash_comment, dollar_quote
+
+
+def _has_truncate_statement(text):
+    """True for a TRUNCATE statement, not the MySQL numeric function
+    TRUNCATE(x, d) (re-review MEDIUM: `SELECT TRUNCATE(12.345,2)` is a
+    SELECT, not a truncation)."""
+    for match in TRUNCATE_RE.finditer(text):
+        rest = text[match.end():].lstrip()
+        if rest.startswith("("):
+            continue
+        return True
+    return False
+
+
+def _delete_has_where_at_same_depth(statement):
+    """True when every `DELETE FROM` of the statement has a WHERE clause at
+    the same parenthesis depth after it. A WHERE inside a subquery or CTE
+    belongs to that subquery, not to the DELETE (re-review R2:
+    `WITH q AS (SELECT id FROM a WHERE active) DELETE FROM demo` deletes
+    every row, and `DELETE FROM t RETURNING (SELECT 1 WHERE true)` too)."""
+    depths = []
+    depth = 0
+    for char in statement:
+        depths.append(depth)
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+    deletes = [match.start() for match in DELETE_FROM_RE.finditer(statement)]
+    if not deletes:
+        return True
+    wheres = [(match.start(), depths[match.start()])
+              for match in WHERE_RE.finditer(statement)]
+    for position in deletes:
+        at_depth = depths[position]
+        if not any(where_pos > position and where_depth == at_depth
+                   for where_pos, where_depth in wheres):
+            return False
+    return True
+
+
+def _sql_reasons_in_text(text, exe_name=None):
     """Check one chunk of SQL text. Comments and quoted literals are
     stripped first: `DELETE FROM t -- WHERE id=1` has no real WHERE, and
     `DELETE FROM t WHERE note = 'drop table x'` really has one."""
-    text = _sql_clean(text)
+    hash_comment, dollar_quote = _sql_client_flags(exe_name)
+    text = _sql_clean(text, hash_comment=hash_comment,
+                      dollar_quote=dollar_quote)
     reasons = []
     if DROP_TABLE_RE.search(text):
         reasons.append("sql_drop_table")
-    if TRUNCATE_RE.search(text):
+    if _has_truncate_statement(text):
         reasons.append("sql_truncate")
     for statement in text.split(";"):
-        if DELETE_FROM_RE.search(statement) and not WHERE_RE.search(statement):
+        if DELETE_FROM_RE.search(statement) \
+                and not _delete_has_where_at_same_depth(statement):
             reasons.append("sql_delete_without_where")
             break
     return reasons
 
 
-def _sql_payload_words(words):
-    """The words of a DB-client command that can carry SQL: operands and
-    `--opt=value` attachments. Plain option words (`-c`, `--server`, ...)
-    are dropped so that a client flag like `--query` cannot be mistaken
-    for SQL (and cannot swallow the rest as a `--` comment)."""
+# Options that carry the SQL itself: their value is SQL even when it
+# starts with a dash (re-review R2: `psql -c '-- migration\nDROP TABLE x'`
+# used to be discarded because the argument began with `-`).
+SQL_QUERY_OPTS = {"-c", "-e", "-C", "--query", "--execute"}
+# Connection options whose value is NOT SQL (a database name, a host, ...):
+# the word after them is dropped (re-review MEDIUM: `psql -d truncate`
+# named a database "truncate").
+SQL_VALUE_OPTS = {"-d", "-D", "-h", "-p", "-P", "-U", "-u", "-n",
+                  "--host", "--port", "--user", "--database", "--dbname"}
+
+
+def _sql_payload_words(words, exe_name=None):
+    """The words of a DB-client command that can carry SQL: operands,
+    `--opt=value` attachments and the values of the SQL-carrying query
+    options. Plain option words (`--server`, ...) are dropped so that a
+    client flag cannot be mistaken for SQL; the values of connection
+    options are dropped too."""
     payload = []
+    expect_sql_value = False
+    skip_value = False
     for word in words:
         text = word.text
+        if expect_sql_value:
+            expect_sql_value = False
+            skip_value = False
+            payload.append(text)
+            continue
+        if skip_value:
+            skip_value = False
+            continue
+        if text in SQL_QUERY_OPTS:
+            expect_sql_value = True
+            continue
+        if text in SQL_VALUE_OPTS:
+            skip_value = True
+            continue
         if text.startswith("-") and text != "-":
-            if "=" in text:
-                after = text.split("=", 1)[1]
-                if after.strip():
-                    payload.append(after)
+            attached_connection_value = any(
+                opt.startswith("--") and text.startswith(opt + "=")
+                for opt in SQL_VALUE_OPTS)
+            if attached_connection_value:
+                continue  # e.g. --host=truncate: a connection value
+            for opt in SQL_QUERY_OPTS:
+                if opt.startswith("--"):
+                    if text.startswith(opt + "="):
+                        after = text.split("=", 1)[1]
+                        if after.strip():
+                            payload.append(after)
+                        break
+                elif len(text) > len(opt) and text.startswith(opt):
+                    # attached query value, e.g. `-c' DROP TABLE demo'`
+                    # tokenised as one word (re-review R2 sql19)
+                    payload.append(text[len(opt):])
+                    break
+            else:
+                if "=" in text:
+                    after = text.split("=", 1)[1]
+                    if after.strip():
+                        payload.append(after)
             continue
         payload.append(text)
     return payload
 
 
-def sql_reasons(words):
+def sql_reasons(words, exe_name=None):
     """Scan the words of a DB-client command for destructive SQL.
     SQL-carrying words are checked individually (a quoted -c argument
     usually holds one or more complete statements) and joined as well
     (unquoted SQL spread over several words)."""
-    payload = _sql_payload_words(words)
+    payload = _sql_payload_words(words, exe_name)
     found = set()
     for word in payload:
-        found.update(_sql_reasons_in_text(word))
+        found.update(_sql_reasons_in_text(word, exe_name))
     joined = " ".join(payload)
-    found.update(_sql_reasons_in_text(joined))
+    found.update(_sql_reasons_in_text(joined, exe_name))
     return sorted(found)
 
 
@@ -930,7 +1127,14 @@ def analyze_words(words, dialect, depth=0):
             if git_force_push(words, exe_index):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
-            reasons.extend(sql_reasons(words))
+            reasons.extend(sql_reasons(words, exe_name))
+        elif exe_name == "truncate":
+            # coreutils `truncate` takes flags (-s, --help, ...); a bare
+            # SQL TRUNCATE statement typed into the shell has none
+            # (re-review MEDIUM: `truncate --help` used to be blocked).
+            if not any(word.text.startswith("-") for word in rest):
+                stmt = " ".join([exe_name] + [word.text for word in rest])
+                reasons.extend(_sql_reasons_in_text(stmt))
         elif exe_name.lower() in BARE_SQL_EXES:
             stmt = " ".join([exe_name] + [w.text for w in rest])
             reasons.extend(_sql_reasons_in_text(stmt))
@@ -956,7 +1160,14 @@ def analyze_words(words, dialect, depth=0):
             if git_force_push(words, exe_index):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
-            reasons.extend(sql_reasons(words))
+            reasons.extend(sql_reasons(words, exe_name))
+        elif exe_name == "truncate":
+            # coreutils `truncate` takes flags (-s, --help, ...); a bare
+            # SQL TRUNCATE statement typed into the shell has none
+            # (re-review MEDIUM: `truncate --help` used to be blocked).
+            if not any(word.text.startswith("-") for word in rest):
+                stmt = " ".join([exe_name] + [word.text for word in rest])
+                reasons.extend(_sql_reasons_in_text(stmt))
         elif exe_name.lower() in BARE_SQL_EXES:
             stmt = " ".join([exe_name] + [w.text for w in rest])
             reasons.extend(_sql_reasons_in_text(stmt))
@@ -1033,8 +1244,9 @@ REASON_INFO = {
     ),
     "git_force_push": (
         "git push --force / -f overwrites the remote history",
-        "Use git push --force-with-lease (the safe alternative), or push "
-        "to a new branch; do not retry the force push through Claude Code.",
+        "Inspect what would be overwritten first (git log, git fetch and "
+        "compare the refs) and ask the user to confirm; do not retry the "
+        "force push through Claude Code.",
     ),
     "sql_drop_table": (
         "DROP TABLE destroys an entire table",
@@ -1295,29 +1507,64 @@ def run_check(command, dialect):
 # --install mode
 # --------------------------------------------------------------------------
 
-def _quote_if_needed(value):
-    """Quote a Windows path with double quotes only when needed. An
-    unquoted absolute path runs in cmd.exe, sh and PowerShell alike; a
-    leading double-quoted string only runs in cmd.exe/sh (PowerShell would
-    treat it as a string, not a command), so paths without whitespace are
-    left bare."""
-    text = str(value)
-    if text and not any(ch.isspace() or ch in "\"'" for ch in text):
-        return text
-    return '"%s"' % text
+def _norm_path(path):
+    """Normalized, case-folded (on Windows) absolute path for comparisons."""
+    return os.path.normcase(os.path.normpath(str(path)))
 
 
-def hook_command_string(script_path):
-    """The value for the hook `command` field that runs this script."""
-    if os.name == "nt":
-        return "%s %s" % (_quote_if_needed(sys.executable),
-                          _quote_if_needed(script_path))
-    return shlex.join([sys.executable, str(script_path)])
+def _split_command_string(text):
+    """Split a hook `command` string into argv-like words (quote aware)."""
+    try:
+        return shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        return text.split()
+
+
+def _new_hook_handler(script_path):
+    """The hook registration in exec form: interpreter and script path are
+    separate argv words, so no shell ever re-parses (or eats the backslashes
+    of) one combined command string - the Windows/Git Bash launch
+    regression of re-review R1 (`command = sys.executable`,
+    `args = [script]`, per https://code.claude.com/docs/en/hooks)."""
+    return {"type": "command", "command": sys.executable,
+            "args": [str(Path(script_path).resolve())]}
+
+
+def _handler_runs_script(handler, script_path):
+    """True when a hooks[] entry really runs this script synchronously:
+    the exec form {command: <python>, args: [<script>]} or the legacy
+    single-string form "<python> <script>". Paths are compared EXACTLY -
+    no substring matching: a `block_destructive.py.bak` or an `echo`
+    handler that merely mentions the path does not count (re-review R5).
+    Async handlers (they cannot block a tool call) and handlers limited by
+    an `if` condition do not count either."""
+    if not isinstance(handler, dict):
+        return False
+    if handler.get("type", "command") != "command":
+        return False
+    if handler.get("async"):
+        return False
+    if handler.get("if"):
+        return False
+    script_target = _norm_path(script_path)
+    command = handler.get("command")
+    args = handler.get("args") or []
+    if isinstance(command, str) and not args:
+        words = _split_command_string(command)
+        return (len(words) == 2
+                and _norm_path(words[0]) == _norm_path(sys.executable)
+                and _norm_path(words[1]) == script_target)
+    if not isinstance(command, str) or not isinstance(args, list):
+        return False
+    if len(args) != 1 or not isinstance(args[0], str):
+        return False
+    return (_norm_path(command) == _norm_path(sys.executable)
+            and _norm_path(args[0]) == script_target)
 
 
 def install(settings_path, script_path):
     settings_path = Path(settings_path).expanduser()
-    script_path = Path(script_path).expanduser()
+    script_path = Path(script_path).expanduser().resolve()
     if not script_path.is_file():
         sys.stderr.write(
             "[%s] ERROR: hook script not found at %s\n"
@@ -1348,47 +1595,77 @@ def install(settings_path, script_path):
     if not isinstance(pre_tool_use, list):
         sys.stderr.write("[%s] ERROR: PreToolUse must be a list.\n" % HOOK_NAME)
         return 1
-    marker = str(script_path)
-
     def covers_shell_tools(matcher):
-        """True when the entry matcher covers both tools this hook guards.
-        Accepts the exact "Bash|PowerShell" form, any order, extra matchers,
-        and wildcard matchers ("*", ".*", "")."""
+        """True when the entry matcher covers both tools this hook guards:
+        the exact "Bash|PowerShell" form (any order, extra matchers), a
+        wildcard ("*", ".*"), an omitted matcher (which covers every tool)
+        or an equivalent anchored regex such as "^(Bash|PowerShell)$"
+        (re-review R5: these are all covered by the matcher semantics of
+        https://code.claude.com/docs/en/hooks#matcher-patterns and must not
+        be duplicated)."""
+        if matcher is None:
+            return True
         if not isinstance(matcher, str):
             return False
-        parts = {part.strip().lower() for part in matcher.split("|") if part.strip()}
-        if not parts or "*" in parts or ".*" in parts:
+        pattern = matcher.strip()
+        if not pattern:
+            return True
+        pattern = re.sub(r"^\(\?[A-Za-z]+\)", "", pattern)
+        if pattern.startswith("^"):
+            pattern = pattern[1:]
+        if pattern.endswith("$"):
+            pattern = pattern[:-1]
+        outer = re.match(r"^\((.*)\)$", pattern, re.DOTALL)
+        if outer:
+            pattern = outer.group(1)
+        parts = {part.strip().lower()
+                 for part in pattern.split("|") if part.strip()}
+        if not parts:
+            return False
+        if "*" in parts or ".*" in parts:
             return True
         return {"bash", "powershell"} <= parts
 
-    def entry_already_installed(entry):
+    def entry_status(entry):
+        """(covers_shell_tools, has_exact_handler) for one PreToolUse entry."""
         if not isinstance(entry, dict):
-            return False
-        if not covers_shell_tools(entry.get("matcher")):
-            return False
-        for handler in entry.get("hooks", []) or []:
-            if not isinstance(handler, dict):
-                continue
-            if handler.get("type", "command") != "command":
-                continue
-            command = handler.get("command")
-            if isinstance(command, str) and marker in command:
-                return True
-            for arg in handler.get("args", []) or []:
-                if isinstance(arg, str) and marker in arg:
-                    return True
-        return False
+            return False, False
+        covers = covers_shell_tools(entry.get("matcher"))
+        exact = any(_handler_runs_script(handler, script_path)
+                    for handler in (entry.get("hooks") or []))
+        return covers, exact
 
     for entry in pre_tool_use:
-        if entry_already_installed(entry):
-            print("[%s] already installed in %s" % (HOOK_NAME, settings_path))
+        covers, exact = entry_status(entry)
+        if not (exact and covers):
+            continue
+        # The script is registered for both tools. A legacy single-string
+        # registration is migrated in place to the exec form, because the
+        # string form breaks when the hook is launched through Git Bash
+        # (re-review R1); the exec form is left untouched.
+        legacy = [handler for handler in (entry.get("hooks") or [])
+                  if _handler_runs_script(handler, script_path)
+                  and isinstance(handler.get("command"), str)
+                  and not (handler.get("args") or [])]
+        if legacy:
+            for handler in legacy:
+                handler.clear()
+                handler.update(_new_hook_handler(script_path))
+            if settings_path.exists():
+                shutil.copy2(settings_path,
+                             settings_path.with_suffix(
+                                 settings_path.suffix + ".bak"))
+            settings_path.write_text(json.dumps(data, indent=2) + "\n",
+                                     encoding="utf-8")
+            print("[%s] migrated the existing registration in %s to the "
+                  "exec form (command + args)" % (HOOK_NAME, settings_path))
             return 0
-    command = hook_command_string(script_path)
+        print("[%s] already installed in %s" % (HOOK_NAME, settings_path))
+        return 0
+    handler = _new_hook_handler(script_path)
     pre_tool_use.append({
         "matcher": "Bash|PowerShell",
-        "hooks": [
-            {"type": "command", "command": command},
-        ],
+        "hooks": [handler],
     })
     if settings_path.exists():
         shutil.copy2(settings_path, settings_path.with_suffix(settings_path.suffix + ".bak"))
@@ -1396,7 +1673,9 @@ def install(settings_path, script_path):
     settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print("[%s] installed hook in %s" % (HOOK_NAME, settings_path))
     print("      matcher: Bash|PowerShell")
-    print("      command: %s" % command)
+    print("      command: %s %s" % (handler["command"], " ".join(handler["args"])))
+    print("      (exec form: the interpreter and the script path are separate"
+          " argv words)")
     print("      log:     %s" % log_path())
     print("Claude Code picks up settings changes automatically; restart it "
           "if the hook does not fire.")
