@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""claude-review - AI code review for GitHub pull requests, from the CLI.
+
+Takes a pull request URL, fetches its diff from the GitHub REST API, builds
+a structured review prompt and asks Claude to produce a structured Markdown
+review comment (summary, risks, suggestions, confidence score).
+
+Two LLM backends are supported and auto-detected:
+
+  * claude : the Claude Code CLI (``claude -p``), using the user's existing
+             login / subscription - no API key needed.
+  * api    : the Anthropic Messages API, using $ANTHROPIC_API_KEY.
+
+Usage:
+  claude-review --pr https://github.com/owner/repo/pull/123
+  claude-review --pr owner/repo#123 --backend api --model claude-sonnet-4-5
+  claude-review --pr <url> --dry-run          # print the prompt, call no LLM
+  claude-review --pr <url> --post             # post the review as a comment
+
+Exit codes:
+  0 success | 2 usage error | 3 GitHub fetch error | 4 LLM backend error
+  5 review output failed validation
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+TOOL_NAME = "claude-review"
+TOOL_VERSION = "1.0.0"
+DEFAULT_API_MODEL = "claude-sonnet-4-5"
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION = "2023-06-01"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_FETCH = 3
+EXIT_BACKEND = 4
+EXIT_VALIDATION = 5
+
+USER_AGENT = "%s/%s (+https://github.com/claude-builders-bounty/claude-builders-bounty)" % (
+    TOOL_NAME,
+    TOOL_VERSION,
+)
+
+REQUIRED_SECTIONS = [
+    ("summary", re.compile(r"^##\s+Summary of changes\s*$", re.MULTILINE)),
+    ("risks", re.compile(r"^##\s+Identified risks\s*$", re.MULTILINE)),
+    ("suggestions", re.compile(r"^##\s+Improvement suggestions\s*$", re.MULTILINE)),
+    ("confidence", re.compile(r"\*\*Confidence score:\*\*\s*(Low|Medium|High)", re.IGNORECASE)),
+]
+
+REVIEW_INSTRUCTIONS = """You are an experienced senior engineer performing a pull request code review.
+
+Produce your review in Markdown using EXACTLY these section headings, in this order:
+
+## Summary of changes
+(2-3 sentences describing what this pull request does and why.)
+
+## Identified risks
+(A bulleted list of correctness, security, performance or compatibility risks. Write "None identified." if there are none.)
+
+## Improvement suggestions
+(A bulleted list of concrete improvements, refactors or missing tests. Write "None." if there are none.)
+
+**Confidence score:** Low
+
+Replace "Low" above with exactly one of: Low, Medium, High - your confidence in this review.
+
+Rules:
+- Be concrete: reference file names and, where useful, line ranges from the diff.
+- Focus on correctness, security, breaking changes, edge cases and test coverage.
+- Output ONLY the review. No preamble, no closing remarks, no code fences around the whole review.
+"""
+
+
+class FetchError(Exception):
+    """Error while talking to the GitHub API."""
+
+
+class BackendError(Exception):
+    """Error from the LLM backend."""
+
+
+class ValidationError(Exception):
+    """The model output did not match the required review format."""
+
+
+def log(message):
+    print("[%s] %s" % (TOOL_NAME, message), file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# PR reference parsing
+# --------------------------------------------------------------------------
+
+def parse_pr_reference(value, repo=None):
+    """Parse a PR reference into (owner, repo, number).
+
+    Accepts:
+      https://github.com/owner/repo/pull/123
+      github.com/owner/repo/pull/123
+      owner/repo#123
+      owner/repo/pull/123
+      123            (only together with --repo owner/repo)
+    """
+    value = value.strip()
+    patterns = [
+        re.compile(
+            r"github\.com[/:]+(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/(?:pull|pr)/(?P<num>\d+)"),
+        re.compile(r"^(?P<owner>[^/#\s]+)/+(?P<repo>[^/#\s]+)#(?P<num>\d+)$"),
+        re.compile(r"^(?P<owner>[^/#\s]+)/(?P<repo>[^/#\s]+)/pull/(?P<num>\d+)$"),
+    ]
+    for pattern in patterns:
+        match = pattern.search(value)
+        if match:
+            return match.group("owner"), match.group("repo"), int(match.group("num"))
+    if value.isdigit():
+        if repo:
+            owner, _, repo_name = repo.partition("/")
+            return owner, repo_name, int(value)
+        raise ValueError(
+            "a bare PR number needs --repo owner/repo: got %r" % value)
+    raise ValueError(
+        "cannot parse PR reference %r - expected a GitHub PR URL, "
+        "owner/repo#123, or a number with --repo" % value)
+
+
+# --------------------------------------------------------------------------
+# GitHub API access
+# --------------------------------------------------------------------------
+
+_TOKEN_CACHE = None
+
+
+def github_token():
+    """Best-effort GitHub token: env vars first, then `gh auth token`."""
+    global _TOKEN_CACHE
+    if _TOKEN_CACHE is not None:
+        return _TOKEN_CACHE or None
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not token and shutil.which("gh"):
+        try:
+            proc = subprocess.run(
+                ["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0:
+                token = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _TOKEN_CACHE = token
+    return token or None
+
+
+def api_get(url, accept="application/vnd.github+json"):
+    headers = {
+        "Accept": accept,
+        "User-Agent": USER_AGENT,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = github_token()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:300].decode("utf-8", "replace")
+        raise FetchError("GitHub API HTTP %d for %s: %s" % (exc.code, url, detail))
+    except urllib.error.URLError as exc:
+        raise FetchError("network error for %s: %s" % (url, exc.reason))
+
+
+def api_post_json(url, payload):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = github_token()
+    if not token:
+        raise FetchError("no GitHub token available - install/authenticate gh CLI "
+                         "or set GITHUB_TOKEN to post a comment")
+    headers["Authorization"] = "Bearer " + token
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:300].decode("utf-8", "replace")
+        raise FetchError("GitHub API HTTP %d posting comment: %s" % (exc.code, detail))
+    except urllib.error.URLError as exc:
+        raise FetchError("network error posting comment: %s" % exc.reason)
+
+
+def fetch_pull_request(owner, repo, number):
+    """Return (meta, files, diff) for a pull request."""
+    base = "https://api.github.com/repos/%s/%s" % (owner, repo)
+    meta = json.loads(api_get("%s/pulls/%d" % (base, number)).decode("utf-8"))
+
+    files = []
+    page = 1
+    while True:
+        url = "%s/pulls/%d/files?per_page=100&page=%d" % (base, number, page)
+        batch = json.loads(api_get(url).decode("utf-8"))
+        files.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+        if page > 30:
+            log("more than 3000 changed files; only the first 3000 are fetched")
+            break
+
+    diff = api_get(
+        "%s/pulls/%d" % (base, number),
+        accept="application/vnd.github.v3.diff",
+    ).decode("utf-8", "replace")
+    return meta, files, diff
+
+
+# --------------------------------------------------------------------------
+# Diff handling and prompt building
+# --------------------------------------------------------------------------
+
+DIFF_FILE_SPLIT = re.compile(r"^diff --git ", re.MULTILINE)
+
+
+def split_diff_by_file(diff_text):
+    """Split a unified diff into per-file sections keyed by b/ path."""
+    sections = {}
+    matches = list(DIFF_FILE_SPLIT.finditer(diff_text))
+    for index, match in enumerate(matches):
+        start = match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(diff_text)
+        chunk = diff_text[start:end]
+        path_match = re.match(r"diff --git a/(.*?) b/(.*)", chunk)
+        path = path_match.group(2).strip() if path_match else "unknown"
+        sections[path] = chunk
+    return sections
+
+
+def truncate(text, limit):
+    if len(text) <= limit:
+        return text, False
+    marker = "\n... [content truncated: %d of %d characters shown] ...\n" % (limit, len(text))
+    return text[:limit] + marker, True
+
+
+def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_budget=3000):
+    """Build the review prompt with smart diff truncation.
+
+    Files are included in order of change volume (additions + deletions), so
+    the most substantial changes always make it into the prompt; each file's
+    diff is capped individually and the whole diff section has a global
+    budget. Files left out are still listed with their stats.
+    """
+    file_sections = split_diff_by_file(diff_text)
+    file_meta = {}
+    for entry in files:
+        file_meta[entry.get("filename", "")] = entry
+
+    stats = []
+    for entry in files:
+        stats.append((
+            entry.get("filename", "unknown"),
+            entry.get("status", "modified"),
+            int(entry.get("additions", 0) or 0),
+            int(entry.get("deletions", 0) or 0),
+            int(entry.get("changes", 0) or 0),
+        ))
+    stats.sort(key=lambda item: item[4], reverse=True)
+
+    lines = []
+    lines.append("# Pull request metadata")
+    lines.append("Repository: %s" % meta.get("base", {}).get("repo", {}).get("full_name", "unknown"))
+    lines.append("PR: #%s %s" % (meta.get("number"), meta.get("title", "")))
+    lines.append("Author: %s" % ((meta.get("user") or {}).get("login", "unknown"),))
+    lines.append("Branch: %s -> %s" % (
+        (meta.get("head") or {}).get("ref"), (meta.get("base") or {}).get("ref")))
+    lines.append("State: %s" % meta.get("state"))
+    lines.append("Size: +%s / -%s across %d file(s)" % (
+        meta.get("additions"), meta.get("deletions"), meta.get("changed_files") or len(files)))
+    body = (meta.get("body") or "").strip()
+    if body:
+        body, _ = truncate(body, body_budget)
+        lines.append("Description:")
+        lines.append(body)
+    lines.append("")
+    lines.append("# Changed files")
+    for name, status, adds, dels, changes in stats:
+        lines.append("- %s (%s, +%d/-%d)" % (name, status, adds, dels))
+    lines.append("")
+    lines.append("# Diff")
+
+    budget = total_budget
+    included = 0
+    omitted = []
+    for name, status, adds, dels, changes in stats:
+        chunk = file_sections.get(name)
+        if chunk is None:
+            omitted.append((name, status, adds, dels,
+                            "no patch available (binary file or too large)"))
+            continue
+        if budget <= 0:
+            omitted.append((name, status, adds, dels, "omitted: global size budget exhausted"))
+            continue
+        chunk_budget = min(per_file_budget, budget)
+        piece, was_truncated = truncate(chunk, chunk_budget)
+        lines.append("")
+        lines.append(piece.rstrip())
+        if was_truncated:
+            lines.append("... [this file's diff truncated at %d characters]" % chunk_budget)
+        budget -= len(piece) + 64
+        included += 1
+
+    if omitted:
+        lines.append("")
+        lines.append("# Files not included in the diff above")
+        for name, status, adds, dels, reason in omitted:
+            lines.append("- %s (%s, +%d/-%d) - %s" % (name, status, adds, dels, reason))
+
+    lines.append("")
+    lines.append("---")
+    lines.append("Diff sections included: %d of %d changed files." % (included, len(files)))
+    return REVIEW_INSTRUCTIONS + "\n---\n\n" + "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Output validation
+# --------------------------------------------------------------------------
+
+def validate_review(text):
+    """Return the list of missing required sections (empty means valid)."""
+    missing = []
+    for name, pattern in REQUIRED_SECTIONS:
+        if not pattern.search(text):
+            missing.append(name)
+    return missing
+
+
+# --------------------------------------------------------------------------
+# LLM backends
+# --------------------------------------------------------------------------
+
+def backend_claude_available():
+    return shutil.which("claude") is not None
+
+
+def backend_api_available():
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def run_claude_cli(prompt, model, timeout):
+    command = ["claude", "-p"]
+    if model:
+        command += ["--model", model]
+    try:
+        proc = subprocess.run(
+            command, input=prompt, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise BackendError("claude CLI not found on PATH")
+    except subprocess.TimeoutExpired:
+        raise BackendError("claude CLI timed out after %ds" % timeout)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()[:500]
+        raise BackendError("claude CLI exited %d: %s" % (proc.returncode, stderr))
+    output = proc.stdout.strip()
+    if not output:
+        raise BackendError("claude CLI returned an empty response")
+    return output
+
+
+def run_anthropic_api(prompt, model, timeout):
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise BackendError("ANTHROPIC_API_KEY is not set (needed for --backend api)")
+    payload = {
+        "model": model or DEFAULT_API_MODEL,
+        "max_tokens": 4096,
+        "system": ("You are a precise, careful code reviewer. You follow the "
+                   "requested output format exactly."),
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "content-type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(ANTHROPIC_URL, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:400].decode("utf-8", "replace")
+        raise BackendError("Anthropic API HTTP %d: %s" % (exc.code, detail))
+    except urllib.error.URLError as exc:
+        raise BackendError("Anthropic API network error: %s" % exc.reason)
+    chunks = [block.get("text", "") for block in result.get("content", [])
+              if block.get("type") == "text"]
+    output = "\n".join(chunks).strip()
+    if not output:
+        raise BackendError("Anthropic API returned an empty response")
+    return output
+
+
+def resolve_backend(name):
+    if name in ("claude", "api"):
+        return name
+    if backend_claude_available():
+        return "claude"
+    if backend_api_available():
+        return "api"
+    return None
+
+
+def generate_review(prompt, backend, model, timeout):
+    """Run the prompt through the backend, validating and retrying once."""
+    last_missing = None
+    current_prompt = prompt
+    for attempt in (1, 2):
+        if backend == "claude":
+            text = run_claude_cli(current_prompt, model, timeout)
+        else:
+            text = run_anthropic_api(current_prompt, model, timeout)
+        missing = validate_review(text)
+        if not missing:
+            return text
+        last_missing = missing
+        log("review output missing sections: %s (attempt %d/2)" % (", ".join(missing), attempt))
+        if attempt == 1:
+            current_prompt = (
+                prompt
+                + "\n\nIMPORTANT: your previous answer did not follow the required "
+                  "format (missing: %s). Reply again with ONLY the review, using the "
+                  "exact headings from the template." % ", ".join(missing))
+    raise ValidationError(
+        "the model output still misses required sections after retry: %s\n"
+        "--- last output ---\n%s" % (", ".join(last_missing), text[:1000]))
+
+
+# --------------------------------------------------------------------------
+# Posting
+# --------------------------------------------------------------------------
+
+def post_comment(owner, repo, number, body):
+    url = "https://api.github.com/repos/%s/%s/issues/%d/comments" % (owner, repo, number)
+    result = api_post_json(url, {"body": body})
+    return result.get("html_url", url)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description="AI code review for a GitHub pull request: fetches the PR "
+                    "diff, asks Claude for a structured Markdown review and "
+                    "prints it (optionally posting it as a comment).",
+        epilog="Exit codes: 0 ok, 2 usage error, 3 GitHub fetch error, "
+               "4 LLM backend error, 5 output validation failed.",
+    )
+    parser.add_argument("--pr", required=True, metavar="URL",
+                        help="pull request URL (https://github.com/owner/repo/pull/123), "
+                             "owner/repo#123, or a number when --repo is given")
+    parser.add_argument("--repo", metavar="owner/repo", default=None,
+                        help="repository to use when --pr is a bare number")
+    parser.add_argument("--backend", choices=["auto", "claude", "api"], default="auto",
+                        help="LLM backend: claude (Claude Code CLI), api "
+                             "(Anthropic API key), or auto-detect (default)")
+    parser.add_argument("--model", default=None, metavar="MODEL",
+                        help="model for the api backend (default %s) or the "
+                             "claude backend (CLI default when unset)" % DEFAULT_API_MODEL)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the constructed prompt and exit without calling any LLM")
+    parser.add_argument("--post", action="store_true",
+                        help="post the review as a comment on the PR "
+                             "(requires gh auth or GITHUB_TOKEN)")
+    parser.add_argument("--header", default=None, metavar="TEXT",
+                        help="header line prepended when posting with --post")
+    parser.add_argument("--output", metavar="PATH", default=None,
+                        help="also write the review to this file")
+    parser.add_argument("--max-chars", type=int, default=150000, metavar="N",
+                        help="global diff budget in characters (default 150000)")
+    parser.add_argument("--per-file-chars", type=int, default=8000, metavar="N",
+                        help="per-file diff cap in characters (default 8000)")
+    parser.add_argument("--timeout", type=int, default=300, metavar="SECONDS",
+                        help="LLM call timeout in seconds (default 300)")
+    parser.add_argument("--version", action="version", version="%s %s" % (TOOL_NAME, TOOL_VERSION))
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        owner, repo, number = parse_pr_reference(args.pr, args.repo)
+    except ValueError as exc:
+        parser.error(str(exc))
+        return EXIT_USAGE
+
+    log("fetching pull request %s/%s#%d ..." % (owner, repo, number))
+    try:
+        meta, files, diff_text = fetch_pull_request(owner, repo, number)
+    except FetchError as exc:
+        log("error: %s" % exc)
+        return EXIT_FETCH
+    log("PR #%s: %d changed files, +%s/-%s, diff %d chars" % (
+        meta.get("number"), len(files), meta.get("additions"),
+        meta.get("deletions"), len(diff_text)))
+
+    prompt = build_prompt(meta, files, diff_text,
+                          args.max_chars, args.per_file_chars)
+
+    if args.dry_run:
+        sys.stdout.write(prompt)
+        sys.stdout.write("\n")
+        log("dry run: prompt is %d characters, no LLM was called" % len(prompt))
+        return EXIT_OK
+
+    if args.backend == "auto":
+        backend = resolve_backend("auto")
+        if backend is None:
+            log("error: no LLM backend available. Authenticate the Claude Code CLI "
+                "(run `claude` once) or set ANTHROPIC_API_KEY. Use --dry-run to "
+                "inspect the generated prompt without an LLM.")
+            return EXIT_BACKEND
+    elif args.backend == "claude":
+        if not backend_claude_available():
+            log("error: --backend claude requested but the claude CLI was not found on PATH")
+            return EXIT_BACKEND
+        backend = "claude"
+    else:
+        if not backend_api_available():
+            log("error: --backend api requested but ANTHROPIC_API_KEY is not set")
+            return EXIT_BACKEND
+        backend = "api"
+    log("using backend: %s" % backend)
+
+    try:
+        review = generate_review(prompt, backend, args.model, args.timeout)
+    except ValidationError as exc:
+        log("error: %s" % exc)
+        return EXIT_VALIDATION
+    except BackendError as exc:
+        log("error: %s" % exc)
+        return EXIT_BACKEND
+
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8") as handle:
+                handle.write(review + "\n")
+            log("review written to %s" % args.output)
+        except OSError as exc:
+            log("error: cannot write output file: %s" % exc)
+            return EXIT_USAGE
+
+    if args.post:
+        header = args.header if args.header is not None else (
+            "> 🤖 Automated AI review by [`claude-review`](https://github.com/claude-builders-bounty/claude-builders-bounty) "
+            "- please verify before acting on it.")
+        body = "%s\n\n%s" % (header, review)
+        try:
+            url = post_comment(owner, repo, number, body)
+            log("comment posted: %s" % url)
+        except FetchError as exc:
+            log("error: %s" % exc)
+            return EXIT_FETCH
+
+    sys.stdout.write(review)
+    sys.stdout.write("\n")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
