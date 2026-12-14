@@ -22,12 +22,21 @@ eval "...", xargs ..., docker/kubectl exec ..., bash heredocs, PowerShell
 here-strings.
 
 Hook protocol (https://code.claude.com/docs/en/hooks):
-  * the event JSON arrives on stdin:
+  * the event JSON arrives on stdin (read as UTF-8, always):
     {"session_id": ..., "cwd": ..., "hook_event_name": "PreToolUse",
      "tool_name": "Bash", "tool_input": {"command": "..."}}
   * exit 0 -> no decision, the normal permission flow applies
   * exit 2 -> the tool call is blocked, the stderr message is fed back
               to Claude
+
+Failure policy (deliberate, documented in README.md too):
+  * an unexpected internal error while analysing a command FAILS OPEN:
+    the call is allowed (a hook bug must not break everyday work), but it
+    is reported on stderr AND appended to the log as an "internal_error"
+    event so it is never silent. The tokenizer/parser are regression-tested
+    against newline-containing commands precisely so this path stays rare.
+  * unreadable hook input (invalid JSON, non-object JSON) FAILS CLOSED
+    (exit 2) and the protocol error is logged (without the raw stdin).
 
 Standalone checks (useful for testing the rules):
   python block_destructive.py --check "rm -rf /tmp/x"
@@ -42,6 +51,9 @@ Environment variables:
                               (default: ~/.claude/hooks/blocked.log)
   BLOCK_DESTRUCTIVE_DISABLE=1 escape hatch: the hook exits 0 without
                               analysing anything (emergency off switch)
+  CLAUDE_PROJECT_DIR          project directory reported in the log as
+                              "project_path" (set by Claude Code); the
+                              event "cwd" is used as fallback
 """
 
 import argparse
@@ -79,6 +91,18 @@ SUDO_VALUE_PREFIXES = ("--user", "--group", "--host", "--role", "--chdir")
 # Shell wrappers: with -c/-Command their operand is executed, so we analyse
 # it recursively.
 BASH_SHELLS = {"sh", "bash", "zsh", "ksh", "dash", "ash", "fish", "busybox"}
+
+# Shell control keywords that never name an executable: a segment may start
+# with one of these and still run a real command later
+# (`if rm -rf /; then ...`, PowerShell `if ($x) { Remove-Item ... -Force }`).
+CONTROL_WORDS = {
+    "if", "then", "else", "elseif", "elif", "fi", "while", "until", "do",
+    "done", "for", "in", "case", "esac", "function", "select",
+    # PowerShell keywords / script-block structure
+    "switch", "data", "begin", "process", "end", "param", "model",
+    "workflow", "class", "throw", "return", "exit", "trap", "finally",
+    "catch", "try", "foreach", "default",
+}
 PS_SHELLS = {"powershell", "pwsh"}
 
 # Executables whose arguments are treated as SQL.
@@ -340,7 +364,7 @@ def tokenize_bash(text):
                 i += 1
             word_start = True
             continue
-        if c in "()":
+        if c in "(){}" and (c in "()" or word_start):
             flush()
             tokens.append((OP, c))
             i += 1
@@ -522,7 +546,7 @@ def tokenize_powershell(text):
                 i += 1
             word_start = True
             continue
-        if c in "(),>":
+        if c in "(){},>":
             flush()
             if c == ">" and text[i + 1:i + 2] == ">":
                 tokens.append((OP, ">>"))
@@ -549,17 +573,28 @@ def tokenize(command, dialect):
 # analysis
 # --------------------------------------------------------------------------
 
-def split_segments(tokens):
+def split_segments(tokens, split_braces=False):
     """Split a token list into simple-command segments (word lists).
     Segments are separated by newlines and by ; | || && &. Other operators
-    (parentheses, redirections, commas) are ignored for our purposes."""
+    (parentheses, redirections, commas) are ignored for our purposes.
+    With split_braces=True (PowerShell), { } script-block braces also
+    separate segments, so a command inside `if (...) { ... }` or
+    `foreach (...) { ... }` is analysed on its own."""
     segments = [[]]
     for token in tokens:
         if isinstance(token, Word):
             segments[-1].append(token)
             continue
-        kind, value = token
-        if kind == NL or (kind == OP and value in SEGMENT_BREAK_OPS):
+        # Newline tokens are one-element tuples ((NL,)); operator tokens
+        # are (OP, value). Never unpack blindly: a malformed or unexpected
+        # token must not crash the hook (C1 regression: "rm -rf x\n" used
+        # to raise ValueError here and fail open silently).
+        if not isinstance(token, tuple) or not token:
+            continue
+        kind = token[0]
+        value = token[1] if len(token) > 1 else None
+        if (kind == NL or (kind == OP and value in SEGMENT_BREAK_OPS)
+                or (split_braces and kind == OP and value in ("{", "}"))):
             if segments[-1]:
                 segments.append([])
     return [segment for segment in segments if segment]
@@ -574,6 +609,9 @@ def resolve_executable(words):
     while i < n:
         text = words[i].text
         low = text.lower()
+        if low in CONTROL_WORDS:
+            i += 1
+            continue
         if text.startswith("$"):
             i += 1
             continue
@@ -629,6 +667,10 @@ def rm_has_recursive_and_force(flag_words):
             continue
         else:
             body = text[1:]
+            # "-" ends the option list (everything after is a path:
+            # `rm -rf -- -r` must not read flags from the path).
+            if "-" in body:
+                body = body.split("-", 1)[0]
             if "r" in body or "R" in body:
                 recursive = True
             if "f" in body:
@@ -665,14 +707,41 @@ def git_force_push(words, exe_index):
         break
     if push_index is None:
         return False
-    for word in after[push_index + 1:]:
-        text = word.text
+    # Options of `git push` whose value may contain arbitrary letters and
+    # must NOT be read as a force flag (regression: `-ofoo` used to be
+    # reported as force because the cluster merely contained an "f").
+    i = push_index + 1
+    n_after = len(after)
+    while i < n_after:
+        text = after[i].text
+        if text in ("-o", "-P", "--push-option", "--receive-pack"):
+            i += 2  # the option consumes the next word as its value
+            continue
         if text == "--force":
             return True
         if text.startswith("--"):
+            i += 1
             continue
-        if text.startswith("-") and text != "-" and "f" in text[1:]:
-            return True
+        if text.startswith("-") and text != "-":
+            body = text[1:]
+            if "-" in body:
+                body = body.split("-", 1)[0]
+            j = 0
+            while j < len(body):
+                ch = body[j]
+                if ch == "o" or ch == "P":
+                    if j == len(body) - 1:
+                        i += 1  # trailing value-taking letter: next word is
+                                # the option value, skip it
+                        break
+                    # letters after o/P belong to the option value
+                    break
+                if ch == "f":
+                    return True
+                j += 1
+            i += 1
+            continue
+        i += 1
     return False
 
 
@@ -685,8 +754,63 @@ WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
 BARE_SQL_EXES = {"drop", "truncate", "delete"}
 
 
+def _sql_clean(text):
+    """Remove SQL string literals, quoted identifiers and comments from a
+    chunk of SQL text, so that dangerous-looking text inside them is not
+    executed SQL and, conversely, a WHERE hidden in a comment does not
+    count as a real WHERE clause.
+
+      '...' (with '' escapes) and "..."  -> replaced by a neutral placeholder
+      -- ... and # ...                    -> line comments removed
+      /* ... */                           -> block comments removed
+    """
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "'":
+                    if text[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(" '' ")
+            i = j + 1 if j < n else n
+            continue
+        if c == '"':
+            j = text.find('"', i + 1)
+            j = n if j == -1 else j
+            out.append(' "" ')
+            i = j + 1
+            continue
+        if text[i:i + 2] in ("--", "/*"):
+            if text[i:i + 2] == "--":
+                j = text.find("\n", i)
+            else:
+                j = text.find("*/", i + 2)
+                j = n if j == -1 else j + 2
+            i = n if j == -1 else j
+            out.append(" ")
+            continue
+        if c == "#":
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+            out.append(" ")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _sql_reasons_in_text(text):
-    """Check one chunk of SQL text (quotes already removed)."""
+    """Check one chunk of SQL text. Comments and quoted literals are
+    stripped first: `DELETE FROM t -- WHERE id=1` has no real WHERE, and
+    `DELETE FROM t WHERE note = 'drop table x'` really has one."""
+    text = _sql_clean(text)
     reasons = []
     if DROP_TABLE_RE.search(text):
         reasons.append("sql_drop_table")
@@ -699,23 +823,45 @@ def _sql_reasons_in_text(text):
     return reasons
 
 
+def _sql_payload_words(words):
+    """The words of a DB-client command that can carry SQL: operands and
+    `--opt=value` attachments. Plain option words (`-c`, `--server`, ...)
+    are dropped so that a client flag like `--query` cannot be mistaken
+    for SQL (and cannot swallow the rest as a `--` comment)."""
+    payload = []
+    for word in words:
+        text = word.text
+        if text.startswith("-") and text != "-":
+            if "=" in text:
+                after = text.split("=", 1)[1]
+                if after.strip():
+                    payload.append(after)
+            continue
+        payload.append(text)
+    return payload
+
+
 def sql_reasons(words):
     """Scan the words of a DB-client command for destructive SQL.
-    Each word is checked on its own (a quoted -c argument usually holds one
-    or more complete statements) and the whole command is checked as well
+    SQL-carrying words are checked individually (a quoted -c argument
+    usually holds one or more complete statements) and joined as well
     (unquoted SQL spread over several words)."""
+    payload = _sql_payload_words(words)
     found = set()
-    for word in words:
-        found.update(_sql_reasons_in_text(word.text))
-    joined = " ".join(word.text for word in words)
+    for word in payload:
+        found.update(_sql_reasons_in_text(word))
+    joined = " ".join(payload)
     found.update(_sql_reasons_in_text(joined))
     return sorted(found)
 
 
 def ps_recurse_and_force(flag_words):
     """True for Remove-Item (or an alias) called with both -Recurse and
-    -Force. PowerShell allows unambiguous abbreviations (-rec, -fo), and we
-    also accept the bash-style -rf/-fr clusters defensively."""
+    -Force. PowerShell allows unambiguous abbreviations (-rec, -fo), the
+    explicit boolean forms (-Recurse:$true / -Force:$true; $false does not
+    count), and we also accept the bash-style -rf/-fr clusters defensively.
+    A colon form with any other value (-Recurse:$var) is not assumed to
+    switch the parameter on."""
     recurse = force = False
     for word in flag_words:
         text = word.text
@@ -723,6 +869,14 @@ def ps_recurse_and_force(flag_words):
             continue
         name = text[1:].lower()
         if not name:
+            continue
+        if ":" in name:
+            param, _, value = name.partition(":")
+            if value == "$true":
+                if "recurse".startswith(param) and param:
+                    recurse = True
+                if "force".startswith(param) and param:
+                    force = True
             continue
         if name in ("rf", "fr"):
             recurse = force = True
@@ -756,7 +910,8 @@ def analyze_words(words, dialect, depth=0):
     # Command substitutions always execute, wherever they appear.
     for word in words:
         for sub in word.subs:
-            for token_list in split_segments(tokenize(sub, dialect)):
+            for token_list in split_segments(tokenize(sub, dialect),
+                                             split_braces=(dialect == "powershell")):
                 for reason in analyze_words(token_list, dialect, depth + 1):
                     if reason not in reasons:
                         reasons.append(reason)
@@ -781,13 +936,15 @@ def analyze_words(words, dialect, depth=0):
             reasons.extend(_sql_reasons_in_text(stmt))
         elif exe_name in PS_SHELLS:
             for word in shell_c_operand(rest):
-                for token_list in split_segments(tokenize(word.text, dialect)):
+                for token_list in split_segments(tokenize(word.text, dialect),
+                                                 split_braces=True):
                     for reason in analyze_words(token_list, dialect, depth + 1):
                         if reason not in reasons:
                             reasons.append(reason)
         elif exe_name in ("invoke-expression", "iex"):
             for word in rest[:1]:
-                for token_list in split_segments(tokenize(word.text, dialect)):
+                for token_list in split_segments(tokenize(word.text, dialect),
+                                                 split_braces=True):
                     for reason in analyze_words(token_list, dialect, depth + 1):
                         if reason not in reasons:
                             reasons.append(reason)
@@ -849,7 +1006,8 @@ def analyze_words(words, dialect, depth=0):
 def analyze_command(command, dialect):
     """Analyse a whole command string. Returns a list of reason codes."""
     reasons = []
-    for segment in split_segments(tokenize(command, dialect)):
+    for segment in split_segments(tokenize(command, dialect),
+                                  split_braces=(dialect == "powershell")):
         for reason in analyze_words(segment, dialect):
             if reason not in reasons:
                 reasons.append(reason)
@@ -921,29 +1079,109 @@ def log_path():
     return DEFAULT_LOG_PATH
 
 
-def log_block(reasons, command, tool_name, cwd, session_id, dialect):
-    """Append one structured JSON line to the blocked-command log.
-    Never raises: a logging problem must not break the hook."""
-    entry = {
-        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "hook": HOOK_NAME,
-        "tool": tool_name,
-        "shell": dialect,
-        "cwd": cwd,
-        "session_id": session_id,
-        "command": command,
-        "reasons": reasons,
-    }
+def project_path(cwd):
+    """Project directory reported in the log: CLAUDE_PROJECT_DIR when
+    Claude Code set it, the event cwd otherwise."""
+    project_dir = (os.environ.get("CLAUDE_PROJECT_DIR") or "").strip()
+    return project_dir or cwd
+
+
+def _lock_log_file(fd):
+    """Best-effort exclusive lock around one log append, so that concurrent
+    hook processes cannot interleave or overwrite each other's line.
+    A locking problem must never lose the log line: on failure we write
+    anyway."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:  # noqa: BLE001 - locking is best effort
+        pass
+
+
+def _unlock_log_file(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def log_event(entry):
+    """Append one structured JSON line to the log. Never raises: a logging
+    problem must not break the hook.
+
+    The log holds full commands, which can be sensitive, so on POSIX the
+    file is created with mode 0600 (owner read/write only; an existing
+    file keeps its permissions). The whole line is written in a single
+    os.write under an advisory lock, which keeps concurrent hook processes
+    from losing or interleaving entries.
+    """
     try:
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            _lock_log_file(fd)
+            os.write(fd, payload)
+        finally:
+            _unlock_log_file(fd)
+            os.close(fd)
     except OSError:
         sys.stderr.write(
             "[%s] WARNING: could not write to the blocked-command log (%s)\n"
             % (HOOK_NAME, log_path())
         )
+    except Exception:  # noqa: BLE001 - logging must never break the hook
+        pass
+
+
+def _base_event(tool_name, cwd, session_id, dialect, command):
+    return {
+        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "hook": HOOK_NAME,
+        "tool": tool_name,
+        "shell": dialect,
+        "cwd": cwd,
+        "project_path": project_path(cwd),
+        "session_id": session_id,
+        "command": command,
+    }
+
+
+def log_block(reasons, command, tool_name, cwd, session_id, dialect):
+    """Append one structured JSON line describing a blocked command."""
+    entry = _base_event(tool_name, cwd, session_id, dialect, command)
+    entry["event"] = "blocked"
+    entry["reasons"] = reasons
+    log_event(entry)
+
+
+def log_error_event(kind, detail, tool_name=None, cwd=None, session_id=None,
+                    command=None, dialect=None):
+    """Log a hook-side anomaly (internal parser error, protocol error).
+    The raw stdin is never stored: only the error kind and a short detail.
+    """
+    entry = _base_event(tool_name, cwd, session_id, dialect, command)
+    entry["event"] = kind
+    entry["detail"] = detail[:500]
+    log_event(entry)
 
 
 # --------------------------------------------------------------------------
@@ -968,9 +1206,11 @@ def run_hook(stdin_text, output_mode):
         event = json.loads(stdin_text)
     except (ValueError, TypeError):
         # Fail closed, like the official hook examples: an unreadable input
-        # is an anomaly, not a normal command.
+        # is an anomaly, not a normal command. The protocol error is logged
+        # (without storing the raw stdin).
         message = ("[%s] BLOCKED: the hook could not read its input "
                    "(stdin was not valid JSON)." % HOOK_NAME)
+        log_error_event("protocol_error", "stdin was not valid JSON")
         if output_mode == "json":
             print(deny_json("Hook could not read its input"))
             return 0
@@ -978,6 +1218,9 @@ def run_hook(stdin_text, output_mode):
         return 2
     if not isinstance(event, dict):
         sys.stderr.write("[%s] BLOCKED: hook input is not a JSON object.\n" % HOOK_NAME)
+        log_error_event("protocol_error",
+                        "hook input is a %s, not a JSON object"
+                        % type(event).__name__)
         return 2
     if event.get("hook_event_name", "PreToolUse") != "PreToolUse":
         return 0
@@ -995,10 +1238,19 @@ def run_hook(stdin_text, output_mode):
     try:
         reasons = analyze_command(command, dialect)
     except Exception as error:  # noqa: BLE001 - a hook bug must not block work
+        # Fail open on purpose (see module docstring): the call proceeds,
+        # but the anomaly is reported on stderr AND logged, so a parser
+        # bug can never pass unnoticed.
         sys.stderr.write(
             "[%s] internal error while analysing the command (%s: %s); "
-            "allowing the call to proceed.\n" % (HOOK_NAME, type(error).__name__, error)
+            "allowing the call to proceed (the error was logged).\n"
+            % (HOOK_NAME, type(error).__name__, error)
         )
+        log_error_event("internal_error",
+                        "%s: %s" % (type(error).__name__, error),
+                        tool_name=tool_name, cwd=event.get("cwd"),
+                        session_id=event.get("session_id"),
+                        command=command, dialect=dialect)
         return 0
     if not reasons:
         return 0
@@ -1017,7 +1269,12 @@ def run_hook(stdin_text, output_mode):
 # --------------------------------------------------------------------------
 
 def run_check(command, dialect):
-    reasons = analyze_command(command, dialect)
+    try:
+        reasons = analyze_command(command, dialect)
+    except Exception as error:  # noqa: BLE001 - diagnostic tool: report, do not traceback
+        sys.stderr.write("[%s] internal error while analysing the command "
+                         "(%s: %s)\n" % (HOOK_NAME, type(error).__name__, error))
+        return 1
     if not reasons:
         print("ALLOW: %s" % command)
         return 0
@@ -1031,10 +1288,23 @@ def run_check(command, dialect):
 # --install mode
 # --------------------------------------------------------------------------
 
+def _quote_if_needed(value):
+    """Quote a Windows path with double quotes only when needed. An
+    unquoted absolute path runs in cmd.exe, sh and PowerShell alike; a
+    leading double-quoted string only runs in cmd.exe/sh (PowerShell would
+    treat it as a string, not a command), so paths without whitespace are
+    left bare."""
+    text = str(value)
+    if text and not any(ch.isspace() or ch in "\"'" for ch in text):
+        return text
+    return '"%s"' % text
+
+
 def hook_command_string(script_path):
     """The value for the hook `command` field that runs this script."""
     if os.name == "nt":
-        return '"%s" "%s"' % (sys.executable, script_path)
+        return "%s %s" % (_quote_if_needed(sys.executable),
+                          _quote_if_needed(script_path))
     return shlex.join([sys.executable, str(script_path)])
 
 
@@ -1073,11 +1343,26 @@ def install(settings_path, script_path):
         return 1
     marker = str(script_path)
 
+    def covers_shell_tools(matcher):
+        """True when the entry matcher covers both tools this hook guards.
+        Accepts the exact "Bash|PowerShell" form, any order, extra matchers,
+        and wildcard matchers ("*", ".*", "")."""
+        if not isinstance(matcher, str):
+            return False
+        parts = {part.strip().lower() for part in matcher.split("|") if part.strip()}
+        if not parts or "*" in parts or ".*" in parts:
+            return True
+        return {"bash", "powershell"} <= parts
+
     def entry_already_installed(entry):
         if not isinstance(entry, dict):
             return False
+        if not covers_shell_tools(entry.get("matcher")):
+            return False
         for handler in entry.get("hooks", []) or []:
             if not isinstance(handler, dict):
+                continue
+            if handler.get("type", "command") != "command":
                 continue
             command = handler.get("command")
             if isinstance(command, str) and marker in command:
@@ -1115,7 +1400,23 @@ def install(settings_path, script_path):
 # CLI
 # --------------------------------------------------------------------------
 
+def ensure_utf8_stdio():
+    """Force UTF-8 (with replacement, never a crash) on stdin/stdout/stderr.
+
+    Windows pipes default to the locale code page, which mangles (or fails
+    to encode) non-ASCII commands and messages; Claude Code always speaks
+    UTF-8 on these streams.
+    """
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None):
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         prog="block_destructive.py",
         description="Claude Code PreToolUse hook that blocks destructive "

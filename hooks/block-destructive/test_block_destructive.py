@@ -365,7 +365,8 @@ def run_hook_process(command=None, tool="Bash", cwd="/home/stefano/project",
     if extra_args:
         args.extend(extra_args)
     return subprocess.run(args, input=payload, capture_output=True,
-                          text=True, env=env)
+                          text=True, encoding="utf-8", errors="replace",
+                          env=env)
 
 
 class TestHookProtocol(unittest.TestCase):
@@ -603,6 +604,399 @@ class TestBareSqlStatements(unittest.TestCase):
     def test_quoted_bare_sql_allowed(self):
         self.assertFalse(blocked('echo "DROP TABLE users"'))
         self.assertFalse(blocked('git commit -m "fix: avoid DROP TABLE"'))
+
+
+
+class TestMultilineCommands(unittest.TestCase):
+    """C1 regression: a plain newline produced a one-element (NL,) token that
+    crashed the `kind, value = token` unpacking; the ValueError was swallowed
+    and the command was ALLOWED. Newlines must behave like `;` separators."""
+
+    MULTILINE_BLOCKED = [
+        "rm -rf /tmp/x\n",
+        "\nrm -rf /tmp/x",
+        "echo ok\nrm -rf /tmp/x",
+        "rm -rf /tmp/x\necho done",
+        "git push --force\norigin main",
+        "psql -c 'DROP TABLE demo'\n",
+        "psql -c 'TRUNCATE TABLE demo'",
+        "psql -c 'DELETE FROM demo'\n\n",
+    ]
+
+    def test_multiline_destructive_commands_blocked(self):
+        for command in self.MULTILINE_BLOCKED:
+            self.assertTrue(blocked(command), repr(command))
+
+    def test_multiline_harmless_commands_allowed(self):
+        self.assertFalse(blocked("ls\npwd"))
+        self.assertFalse(blocked("echo one\necho two\n"))
+        self.assertFalse(blocked("git push origin main\n"))
+
+    def test_newline_rm_rf_blocked_end_to_end(self):
+        proc = run_hook_process("rm -rf /tmp/x\n")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("BLOCKED", proc.stderr)
+        self.assertNotIn("internal error", proc.stderr)
+
+    def test_newline_harmless_allowed_end_to_end(self):
+        proc = run_hook_process("ls\npwd")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stderr, "")
+
+    def test_powershell_newline_blocked_end_to_end(self):
+        proc = run_hook_process("Remove-Item C:\\temp -Recurse -Force\n",
+                                tool="PowerShell")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("internal error", proc.stderr)
+
+    def test_check_mode_multiline_no_traceback(self):
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT), "--check", "rm -rf demo\n"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("BLOCKED", proc.stdout)
+
+
+class TestGitPushOptionValues(unittest.TestCase):
+    """`git push -o <opt>` / `-P`: the option value must be consumed, never
+    read as a force flag (`-ofoo` used to be reported as force)."""
+
+    def test_attached_option_value_not_force(self):
+        self.assertFalse(blocked("git push -ofoo origin main"))
+
+    def test_separate_option_value_not_force(self):
+        self.assertFalse(blocked("git push -o foo origin main"))
+
+    def test_option_value_containing_f_not_force(self):
+        self.assertFalse(blocked("git push -o ci.force origin main"))
+        self.assertFalse(blocked("git push -P push.option=1 origin main"))
+
+    def test_push_option_then_real_force_blocked(self):
+        self.assertTrue(blocked("git push -o foo --force origin main"))
+        self.assertTrue(blocked("git push -o foo -f origin main"))
+
+    def test_force_still_blocked(self):
+        self.assertTrue(blocked("git push -f origin main"))
+        self.assertTrue(blocked("git push --force origin main"))
+        self.assertTrue(blocked("git push -uf origin main"))
+        self.assertTrue(blocked("git push origin main --force"))
+
+
+class TestSqlCommentsAndLiterals(unittest.TestCase):
+    """A WHERE hidden in an SQL comment is not a real WHERE; destructive
+    text inside a quoted literal is not executed SQL."""
+
+    def test_where_in_line_comment_does_not_count(self):
+        self.assertTrue(blocked("psql -c 'DELETE FROM demo -- WHERE id=4'"))
+        self.assertIn("sql_delete_without_where",
+                      reasons_for("psql -c 'DELETE FROM demo -- WHERE id=4'"))
+
+    def test_where_in_block_comment_does_not_count(self):
+        self.assertTrue(blocked("psql -c 'DELETE FROM t /* WHERE 1=1 */'"))
+
+    def test_where_in_hash_comment_does_not_count(self):
+        self.assertTrue(blocked("mysql -e 'DELETE FROM t # WHERE x'"))
+
+    def test_real_where_allowed(self):
+        self.assertFalse(blocked("psql -c 'DELETE FROM t WHERE id=1'"))
+
+    def test_destructive_text_in_literal_allowed(self):
+        self.assertFalse(blocked("psql -c \"SELECT 'DROP TABLE x'\""))
+
+    def test_where_value_in_literal_is_still_a_where(self):
+        self.assertFalse(blocked(
+            "psql -c \"DELETE FROM t WHERE note = 'drop table t'\""))
+
+    def test_bare_sql_where_in_comment_blocked(self):
+        self.assertTrue(blocked("DELETE FROM sessions -- wipe everything"))
+
+    def test_client_flags_are_not_sql(self):
+        self.assertFalse(blocked(
+            "sqlcmd --query 'DELETE FROM t WHERE id=1' --server x"))
+        self.assertTrue(blocked(
+            "sqlcmd --query 'DELETE FROM t' --server x"))
+
+
+class TestPowerShellScriptBlocks(unittest.TestCase):
+    """`-Recurse:$true` boolean switches and script blocks (`if (...) { ... }`,
+    `foreach`, `switch`) used to pass unanalysed."""
+
+    def test_recurse_true_force_true_blocked(self):
+        self.assertTrue(blocked("Remove-Item demo -Recurse:$true -Force:$true",
+                                "powershell"))
+
+    def test_recurse_false_not_counted(self):
+        self.assertFalse(blocked("Remove-Item demo -Recurse:$false -Force:$true",
+                                 "powershell"))
+
+    def test_mixed_boolean_and_abbreviated(self):
+        self.assertTrue(blocked("Remove-Item demo -Recurse -Force:$true",
+                                "powershell"))
+        self.assertTrue(blocked("Remove-Item demo -rec:$true -fo:$true",
+                                "powershell"))
+
+    def test_if_script_block_blocked(self):
+        self.assertTrue(blocked(
+            "if ($true) { Remove-Item demo -Recurse -Force }", "powershell"))
+
+    def test_foreach_script_block_blocked(self):
+        self.assertTrue(blocked(
+            "foreach ($f in Get-ChildItem) { Remove-Item $f -Recurse -Force }",
+            "powershell"))
+
+    def test_switch_script_block_blocked(self):
+        self.assertTrue(blocked(
+            "switch ($x) { default { Remove-Item demo -Recurse -Force } }",
+            "powershell"))
+
+    def test_script_block_without_force_allowed(self):
+        self.assertFalse(blocked(
+            "if ($true) { Remove-Item demo -Recurse }", "powershell"))
+
+    def test_normal_script_block_allowed(self):
+        self.assertFalse(blocked(
+            "if ($x) { Get-ChildItem demo -Recurse -Force }", "powershell"))
+
+    def test_bash_if_then_blocked(self):
+        self.assertTrue(blocked("if true; then rm -rf /x; fi"))
+
+    def test_bash_for_loop_blocked(self):
+        self.assertTrue(blocked("for f in a b; do rm -rf $f; done"))
+
+
+class TestRmDashDash(unittest.TestCase):
+    """Everything after `--` is a path, never a flag."""
+
+    def test_dash_dash_ends_option_parsing(self):
+        self.assertFalse(blocked("rm -- -rf dir"))
+        self.assertFalse(blocked("rm -r -- -rf dir"))
+
+    def test_real_flags_before_dash_dash_still_blocked(self):
+        self.assertTrue(blocked("rm -rf -- -r dir"))
+
+
+class TestProtocolAndLogging(unittest.TestCase):
+    """Protocol errors and internal errors are logged (never silent), the
+    log carries the project path, is private on POSIX, and survives
+    concurrent hooks and non-ASCII commands."""
+
+    def test_invalid_json_logs_protocol_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process(raw="{not valid json",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file)})
+            self.assertEqual(proc.returncode, 2)
+            raw_log = log_file.read_text(encoding="utf-8")
+            entry = json.loads(raw_log.strip())
+            self.assertEqual(entry["event"], "protocol_error")
+            # the raw stdin is never stored
+            self.assertNotIn("not valid json", raw_log)
+
+    def test_non_object_input_logs_protocol_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process(raw="[]",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file)})
+            self.assertEqual(proc.returncode, 2)
+            entry = json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["event"], "protocol_error")
+
+    def test_log_entry_has_project_path_with_cwd_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process("rm -rf /x",
+                                    cwd="/work/project/subdir",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file)})
+            self.assertEqual(proc.returncode, 2)
+            entry = json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["cwd"], "/work/project/subdir")
+            self.assertEqual(entry["project_path"], "/work/project/subdir")
+            self.assertEqual(entry["event"], "blocked")
+
+    def test_claude_project_dir_wins_over_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process("rm -rf /x",
+                                    cwd="/work/project/subdir",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file),
+                                               "CLAUDE_PROJECT_DIR":
+                                               "/work/project"})
+            self.assertEqual(proc.returncode, 2)
+            entry = json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["project_path"], "/work/project")
+            self.assertEqual(entry["cwd"], "/work/project/subdir")
+
+    @unittest.skipIf(os.name == "nt", "POSIX file permissions")
+    def test_log_file_created_with_owner_only_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process("rm -rf /x",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file)})
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(log_file.stat().st_mode & 0o777, 0o600)
+
+    def test_concurrent_blocks_are_all_logged(self):
+        commands = ["rm -rf /tmp/concurrent-%d" % i for i in range(8)]
+        env = dict(os.environ)
+        env.pop("BLOCK_DESTRUCTIVE_DISABLE", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            env["BLOCK_DESTRUCTIVE_LOG"] = str(log_file)
+            procs = []
+            try:
+                for command in commands:
+                    payload = json.dumps({
+                        "session_id": "race", "cwd": "/w",
+                        "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                        "tool_input": {"command": command}}).encode("utf-8")
+                    procs.append(subprocess.Popen(
+                        [sys.executable, str(HOOK_SCRIPT)], stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env=env))
+                for proc, payload in zip(procs,
+                                         [json.dumps({
+                         "session_id": "race", "cwd": "/w",
+                         "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                         "tool_input": {"command": c}}).encode("utf-8")
+                      for c in commands]):
+                    proc.communicate(payload, timeout=30)
+                lines = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), len(commands))
+                seen = set()
+                for line in lines:
+                    entry = json.loads(line)
+                    self.assertEqual(entry["event"], "blocked")
+                    seen.add(entry["command"])
+                self.assertEqual(seen, set(commands))
+            finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_unicode_command_blocked_and_logged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "blocked.log"
+            proc = run_hook_process("rm -rf diré",
+                                    env_extra={"BLOCK_DESTRUCTIVE_LOG":
+                                               str(log_file)})
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("internal error", proc.stderr)
+            self.assertIn("BLOCKED", proc.stderr)
+            entry = json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["command"], "rm -rf diré")
+
+
+class TestInstallCleanHome(unittest.TestCase):
+    """C2 regression: the two documented installation commands must work
+    on an empty home directory (no ~/.claude, no ~/.claude/hooks)."""
+
+    def _fake_home_env(self, home):
+        env = dict(os.environ)
+        env.pop("BLOCK_DESTRUCTIVE_DISABLE", None)
+        if os.name == "nt":
+            env["USERPROFILE"] = str(home)
+            env["HOMEDRIVE"] = str(home)[:2]
+            env["HOMEPATH"] = str(home)[2:] or "\\"
+        else:
+            env["HOME"] = str(home)
+        return env
+
+    def test_readme_install_steps_on_empty_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = self._fake_home_env(home)
+            # step 1 of the README: create the directory, copy the script in
+            hooks_dir = home / ".claude" / "hooks"
+            hooks_dir.mkdir(parents=True)
+            shutil.copy2(str(HOOK_SCRIPT), str(hooks_dir / "block_destructive.py"))
+            # step 2 of the README: --install with no extra arguments
+            proc = subprocess.run(
+                [sys.executable,
+                 str(hooks_dir / "block_destructive.py"), "--install"],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            settings = home / ".claude" / "settings.json"
+            self.assertTrue(settings.exists())
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            entries = data["hooks"]["PreToolUse"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["matcher"], "Bash|PowerShell")
+            # and the hook actually blocks when run from the installed copy
+            blocked_log = home / ".claude" / "hooks" / "blocked.log"
+            env["BLOCK_DESTRUCTIVE_LOG"] = str(blocked_log)
+            payload = json.dumps({
+                "session_id": "install-test", "cwd": str(home),
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf /tmp/x"}}).encode("utf-8")
+            proc2 = subprocess.run(
+                [sys.executable, str(hooks_dir / "block_destructive.py")],
+                input=payload, capture_output=True, env=env)
+            self.assertEqual(proc2.returncode, 2)
+            self.assertTrue(blocked_log.exists())
+
+
+class TestInstallMatcherVerification(unittest.TestCase):
+    """--install must not report "already installed" when the existing
+    entry guards a different matcher (e.g. only Edit)."""
+
+    def test_edit_only_entry_does_not_satisfy_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            original = {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Edit",
+                         "hooks": [{"type": "command",
+                                    "command": "echo hi"}]}
+                    ]
+                },
+            }
+            settings.write_text(json.dumps(original), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--install",
+                 "--settings", str(settings),
+                 "--script-path", str(HOOK_SCRIPT)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("already installed", proc.stdout)
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            entries = data["hooks"]["PreToolUse"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[1]["matcher"], "Bash|PowerShell")
+
+    def test_same_path_under_bash_only_matcher_installs_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            original = {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash",
+                         "hooks": [{"type": "command",
+                                    "command": str(HOOK_SCRIPT)}]}
+                    ]
+                },
+            }
+            settings.write_text(json.dumps(original), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--install",
+                 "--settings", str(settings),
+                 "--script-path", str(HOOK_SCRIPT)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["hooks"]["PreToolUse"]), 2)
 
 
 if __name__ == "__main__":
