@@ -50,4 +50,13 @@ You're in the right place.
 
 ---
 
+---
+
+## Contributed tools
+
+- **[claude-review](claude-review/README.md)** — CLI + GitHub Action that reviews a pull request with Claude and posts a structured Markdown review comment (summary of changes, risks, improvement suggestions, confidence score). Submission for [#4](../../issues/4).
+
+---
+
 *Started by the Claude builder community · March 2026 · MIT License*
+
