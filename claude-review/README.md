@@ -75,7 +75,7 @@ claude-review --pr https://github.com/owner/repo/pull/123
 
 ```powershell
 # one-off profile alias
-Set-Content -Path $PROFILE -Value 'function claude-review { python "C:\path\to\repo\claude-review\claude-review" @args }' -Append
+Add-Content -Path $PROFILE -Value 'function claude-review { python "C:\path\to\repo\claude-review\claude-review" @args }'
 ```
 
 or copy the script to a folder on your PATH as `claude-review.cmd` containing
@@ -145,6 +145,11 @@ Diff truncation is smart, not naive:
   characters, so even 3000-file PRs keep the prompt inside the budget.
 - A PR that is empty or changes only binary files exits 0 with a message and
   no LLM call.
+- Splitting a raw diff: filenames with spaces cannot be recovered from
+  git's unquoted `diff --git` header alone (a path may itself contain
+  ` b/`). The CLI disambiguates with the GitHub API filenames and falls
+  back to the first ` b/` separator, so only paths that literally contain
+  ` b/` can be mis-split without the API list.
 
 ## GitHub Action
 
@@ -157,7 +162,11 @@ backend and posts the result as a comment. To use it in your repository:
 2. Copy the whole `claude-review/` directory into your repository as well
    (the workflow runs `python claude-review/claude-review`), or adjust the
    path in the workflow's `run:` step to wherever you put the script. The
-   workflow alone is not enough: it calls the CLI.
+   workflow alone is not enough: it calls the CLI. For `pull_request`
+   events the workflow runs the CLI from a checkout of the **base** commit
+   (never from the PR merge), so the base branch must contain the
+   `claude-review/` directory; use `workflow_dispatch` with the `pr_url`
+   input to try it before the branch is merged.
 3. Add an `ANTHROPIC_API_KEY` repository secret. Without it the review step
    prints a warning, skips generation and exits 0 - it never blocks the PR.
    Repository secrets are never passed to workflows triggered by pull
@@ -170,12 +179,15 @@ backend and posts the result as a comment. To use it in your repository:
    (`contents: read`, `pull-requests: write`). For PRs opened **from a
    fork**, GitHub issues a read-only token even when a key is available, so
    the workflow detects fork PRs (GitHub renders the boolean as lowercase
-   `"true"`) and skips posting - the review is still generated and uploaded
-   as an artifact. To allow posting on fork PRs, provide a write-capable
-   token from a repository secret wired into `GITHUB_TOKEN`.
-6. The checkout uses `persist-credentials: false`: the merge commit of the
-   pull request is checked out read-only and its credentials are never
-   written into the workspace git config.
+   `"true"`) and **never posts** - the review is still generated and
+   uploaded as an artifact. This workflow intentionally does not post on
+   fork PRs even with a write-capable token; if you need a comment on a
+   fork PR, run the CLI manually with a write-capable token (authenticated
+   `gh` or `GITHUB_TOKEN`).
+6. For `pull_request` events the checkout targets the **base** commit
+   (`github.event.pull_request.base.sha`), so the CLI always runs from
+   trusted base code instead of the PR merge, and `persist-credentials:
+   false` keeps the checkout credentials out of the workspace git config.
 
 Event data (the PR URL) reaches the tool through environment variables, not
 by shell interpolation, and only the review step is `continue-on-error`: a

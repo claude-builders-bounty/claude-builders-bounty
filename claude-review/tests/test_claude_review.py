@@ -15,8 +15,6 @@ import os
 import shutil
 import subprocess
 import sys
-import json
-import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -44,6 +42,8 @@ mod = load_tool()
 REAL_GIT_DIFF = ("diff --git \"a/caf\\303\\251.py\" \"b/caf\\303\\251.py\"\nindex 7898192..6178079 100644\n--- \"a/caf\\303\\251.py\"\n+++ \"b/caf\\303\\251.py\"\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/foo bar.py b/foo bar.py\nindex a29bdeb..7686dc4 100644\n--- a/foo bar.py\t\n+++ b/foo bar.py\t\n@@ -1 +1 @@\n-line1\n+line1 changed\ndiff --git a/logo.bin b/logo.bin\nindex bfa7018..ffd1eec 100644\nBinary files a/logo.bin and b/logo.bin differ\n")
 WORKFLOW_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), ".github", "workflows", "claude-review.yml")
+README_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
+    __file__))), "README.md")
 
 
 VALID_REVIEW = {
@@ -301,6 +301,48 @@ class TestStructuredValidation(unittest.TestCase):
         review = dict(VALID_REVIEW, summary=["Fixed it!", "Coverage good?"])
         self.assertEqual(mod.validate_structured(review), [])
 
+    def test_rejects_markdown_structure_injection(self):
+        cases = [
+            dict(VALID_REVIEW, summary=["~~~Changes apply.", "Tests pass."]),
+            dict(VALID_REVIEW, summary=["```Changes apply.", "Tests pass."]),
+            dict(VALID_REVIEW, risks=["Risk.\r\r## Other heading"]),
+            dict(VALID_REVIEW, summary=["Adds feature.\u200b", "Second one."]),
+            dict(VALID_REVIEW, risks=["Risk with \ud800 surrogate"]),
+            dict(VALID_REVIEW, summary=["# Heading look.", "Second one."]),
+        ]
+        for review in cases:
+            self.assertTrue(mod.validate_structured(review), review)
+
+    def test_rejects_packed_punctuation_and_punctuation_only(self):
+        for summary in (["One!Two!", "Three?Four."],
+                        [".", "?"],
+                        ["No!", "?Also here."]):
+            review = dict(VALID_REVIEW, summary=summary)
+            self.assertTrue(mod.validate_structured(review), summary)
+
+    def test_rejects_extra_keys_and_nan(self):
+        review = dict(VALID_REVIEW)
+        review["Summary"] = ["Ignored."]
+        self.assertTrue(mod.validate_structured(review))
+        for payload in (
+                '{"summary": ["One."], "risks": ["Two."], '
+                '"suggestions": ["Three."], "confidence": "High", '
+                '"extra": NaN}',
+                '{"summary": ["One."], "risks": ["Two."], '
+                '"suggestions": ["Three."], "confidence": NaN}'):
+            with self.assertRaises(mod.ValidationError):
+                mod.extract_json_object(payload)
+
+    def test_deep_nesting_is_a_validation_error_not_a_crash(self):
+        deep = "[" * 5000 + "]" * 5000
+        with self.assertRaises(mod.ValidationError):
+            mod.extract_json_object(deep)
+
+    def test_surrogate_never_reaches_the_output_file(self):
+        payload = json.dumps(dict(VALID_REVIEW, risks=["Risk \ud800 here"]))
+        with self.assertRaises(mod.ValidationError):
+            mod.parse_model_output(payload)
+
     def test_render_markdown(self):
         rendered = mod.render_markdown(VALID_REVIEW)
         lines = rendered.split("\n")
@@ -424,6 +466,34 @@ class TestPosting(unittest.TestCase):
         self.assertTrue(created)
         post.assert_called_once()
         patch.assert_not_called()
+
+    def test_installation_token_falls_back_to_actions_bot(self):
+        comments = [
+            {"id": 41, "body": mod.COMMENT_MARKER + " older",
+             "user": {"login": "someone-else"}},
+            {"id": 42, "body": "x " + mod.COMMENT_MARKER,
+             "user": {"login": "github-actions[bot]"}},
+        ]
+        err = mod.FetchError("GitHub API HTTP 403 for "
+                             "https://api.github.com/user: "
+                             "Resource not accessible by integration")
+        with mock.patch.object(mod, "api_get_json",
+                               side_effect=[err, comments]), \
+             mock.patch.object(mod.sys, "stderr", io.StringIO()), \
+             mock.patch.object(mod, "api_post_json") as post, \
+             mock.patch.object(mod, "api_patch_json",
+                               return_value={"html_url": "u2"}) as patch:
+            url, created = mod.post_review_comment("o", "r", 1, "body")
+        self.assertFalse(created)
+        self.assertIn("/issues/comments/42", patch.call_args[0][0])
+        post.assert_not_called()
+
+    def test_user_lookup_error_other_than_403_raises(self):
+        err = mod.FetchError("GitHub API HTTP 401 for "
+                             "https://api.github.com/user: Bad credentials")
+        with mock.patch.object(mod, "api_get_json", side_effect=[err]):
+            with self.assertRaises(mod.FetchError):
+                mod.find_existing_review_comment("o", "r", 1)
 
     def test_updates_own_comment_not_a_foreign_one(self):
         comments = [
@@ -618,6 +688,28 @@ class TestRealGitDiff(unittest.TestCase):
             total_budget=10 ** 6, per_file_budget=10 ** 6)
         self.assertEqual((included, total), (1, 1))
 
+    def test_two_spaced_paths_fallback_without_known_names(self):
+        diff = ("diff --git a/foo bar.py b/foo bar.py\n"
+                "--- a/foo bar.py\n+++ b/foo bar.py\n"
+                "@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/bar baz.py b/bar baz.py\n"
+                "--- a/bar baz.py\n+++ b/bar baz.py\n"
+                "@@ -1 +1 @@\n-c\n+d\n")
+        sections = mod.split_diff_by_file(diff)
+        self.assertEqual(sorted(sections), ["bar baz.py", "foo bar.py"])
+        self.assertIn("+b", sections["foo bar.py"])
+        self.assertIn("+d", sections["bar baz.py"])
+
+    def test_hunk_marker_only_counts_at_line_start(self):
+        binary_like = ("diff --git a/logo@@2.bin b/logo@@2.bin\n"
+                       "index 1111111..2222222 100644\n"
+                       "GIT binary patch\n")
+        self.assertTrue(mod._chunk_is_binary(binary_like))
+        textual = ("diff --git a/foo@@bar.py b/foo@@bar.py\n"
+                   "--- a/foo@@bar.py\n+++ b/foo@@bar.py\n"
+                   "@@ -1 +1 @@\n-a\n+b\n")
+        self.assertFalse(mod._chunk_is_binary(textual))
+
     @unittest.skipUnless(shutil.which("git"), "git is not available")
     def test_live_git_diff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -669,6 +761,37 @@ class TestHttpRobustness(unittest.TestCase):
             with self.assertRaises(mod.BackendError):
                 mod.run_anthropic_api("prompt", None, 10)
 
+    def test_incomplete_read_while_reading_github_error_body(self):
+        import http.client
+        exc = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "err", {}, None)
+
+        def boom():
+            raise http.client.IncompleteRead(b"partial")
+
+        exc.read = boom
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=exc):
+            with self.assertRaises(mod.FetchError):
+                mod.api_get_json("https://api.github.com/x")
+
+    def test_incomplete_read_while_reading_backend_error_body(self):
+        import http.client
+        exc = urllib.error.HTTPError(
+            "https://api.anthropic.com/v1/messages", 500, "err", {}, None)
+
+        def boom():
+            raise http.client.IncompleteRead(b"partial")
+
+        exc.read = boom
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=exc):
+            with self.assertRaises(mod.BackendError):
+                mod.run_anthropic_api("prompt", None, 10)
+
     def test_max_tokens_with_complete_json_is_incomplete(self):
         payload = {"stop_reason": "max_tokens",
                    "content": [{"type": "text", "text": json.dumps(VALID_REVIEW)}]}
@@ -685,17 +808,28 @@ class TestHttpRobustness(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
              mock.patch.object(mod.urllib.request, "urlopen",
                                return_value=FakeResponse(
-                                   json.dumps(payload).encode("utf-8"))), \
+                                   json.dumps(payload).encode("utf-8"))) as urlopen, \
              mock.patch.object(mod.sys, "stderr", io.StringIO()):
             with self.assertRaises(mod.ValidationError):
                 mod.generate_review("prompt", "api", None, 10)
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_max_tokens_retry_counts_backend_calls(self):
+        with mock.patch.object(mod, "run_anthropic_api",
+                               side_effect=mod.ValidationError(
+                                   "stopped at max_tokens")) as fake, \
+             mock.patch.object(mod.sys, "stderr", io.StringIO()):
+            with self.assertRaises(mod.ValidationError):
+                mod.generate_review("prompt", "api", None, 10)
+        self.assertEqual(fake.call_count, 2)
 
 
 # --- workflow file -------------------------------------------------------------
 
 class TestWorkflowFile(unittest.TestCase):
     def setUp(self):
-        self.text = open(WORKFLOW_PATH, encoding="utf-8").read()
+        with open(WORKFLOW_PATH, encoding="utf-8") as handle:
+            self.text = handle.read()
 
     def test_fork_check_uses_lowercase_boolean(self):
         self.assertIn('if [ "${IS_FORK:-}" = "true" ]; then', self.text)
@@ -710,6 +844,15 @@ class TestWorkflowFile(unittest.TestCase):
     def test_checkout_does_not_persist_credentials(self):
         self.assertIn("persist-credentials: false", self.text)
 
+    def test_checkout_uses_the_trusted_base_ref(self):
+        self.assertIn("github.event.pull_request.base.sha || github.sha",
+                      self.text)
+        checkout_at = self.text.index("- name: Checkout")
+        ref_at = self.text.index("ref: ${{ github.event.pull_request.base.sha",
+                                 checkout_at)
+        run_at = self.text.index("python claude-review/claude-review")
+        self.assertLess(ref_at, run_at)
+
     def test_continue_on_error_only_on_the_review_step(self):
         occurrences = [line for line in self.text.split("\n")
                        if line.strip().startswith("continue-on-error")]
@@ -720,6 +863,16 @@ class TestWorkflowFile(unittest.TestCase):
         self.assertIn("permissions:", self.text)
         self.assertIn("pull-requests: write", self.text)
         self.assertIn("contents: read", self.text)
+
+
+class TestReadmeFile(unittest.TestCase):
+    def setUp(self):
+        with open(README_PATH, encoding="utf-8") as handle:
+            self.text = handle.read()
+
+    def test_windows_profile_uses_add_content(self):
+        self.assertNotIn("Set-Content -Path $PROFILE", self.text)
+        self.assertIn("Add-Content -Path $PROFILE", self.text)
 
 
 if __name__ == "__main__":

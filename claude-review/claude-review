@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -107,6 +108,13 @@ Contract rules (validated automatically; invalid output is rejected):
 - The response must be the bare JSON object and nothing else: no code
   fences, no prose before or after it, exactly one JSON object, and no
   duplicate keys.
+- The JSON object must contain EXACTLY the four keys summary, risks,
+  suggestions and confidence - no extra keys.
+- Every string must be plain single-line text: no control characters, no
+  zero-width or invisible characters, and no ``` or ~~~ fence
+  delimiters. Each summary string must be a real sentence of at least
+  two words, and sentence-ending punctuation ('.', '!' or '?') must be
+  followed by a space or end the string.
 """
 
 DATA_BEGIN = "==================== BEGIN PULL REQUEST DATA ===================="
@@ -271,7 +279,11 @@ def _api_call(url, method="GET", payload=None,
                 raw = response.read()
             break
         except urllib.error.HTTPError as exc:
-            detail = _decode_body(exc.read())
+            try:
+                body = exc.read()
+            except http.client.HTTPException:
+                body = b""
+            detail = _decode_body(body)
             if exc.code == 429 and attempt < attempts:
                 last_error = FetchError("%s HTTP 429 (rate limit) for %s" % (label, url))
                 time.sleep(2 * attempt)
@@ -379,9 +391,21 @@ def _git_unquote(quoted):
 
 
 def _split_diff_header(first_line):
-    """Return the b-side path of a 'diff --git' header, decoding git quotes."""
+    """Return the b-side path of a 'diff --git' header, decoding git quotes.
+
+    git does not quote paths containing spaces, so when the strict pattern
+    fails, fall back to the first " b/" separator after "diff --git a/".
+    A path that itself contains " b/" cannot be recovered this way; the
+    GitHub API filenames (known_names) disambiguate those.
+    """
     match = _DIFF_HEADER.match(first_line)
     if not match:
+        prefix = "diff --git a/"
+        if first_line.startswith(prefix):
+            rest = first_line[len(prefix):]
+            sep = rest.find(" b/")
+            if sep > 0:
+                return rest[sep + 3:]
         return None
     quoted = match.group("s2")
     if quoted is not None:
@@ -405,9 +429,16 @@ def _match_known_path(first_line, known_names):
     return None
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@", re.MULTILINE)
+
+
 def _chunk_is_binary(chunk):
-    """True when a diff section carries no textual patch (a real binary diff)."""
-    if "@@" in chunk:
+    """True when a diff section carries no textual patch (a real binary diff).
+
+    Only real hunk headers count: "@@" must start a line, so a path like
+    "logo@@2.bin" is not mistaken for a section that has a textual patch.
+    """
+    if _HUNK_HEADER_RE.search(chunk):
         return False
     return ("GIT binary patch" in chunk
             or "Binary files " in chunk
@@ -572,6 +603,11 @@ def _reject_duplicate_keys(pairs):
     return dict(pairs)
 
 
+def _reject_json_constant(name):
+    """json.loads parse_constant hook: NaN and Infinity are not JSON."""
+    raise ValueError("JSON constant %s is not allowed" % name)
+
+
 def extract_json_object(text):
     """Extract the single bare JSON object a model was asked to return.
 
@@ -597,12 +633,57 @@ def extract_json_object(text):
             "the response is not a single bare JSON object (no prose, no "
             "code fences, no extra objects)")
     try:
-        obj = json.loads(stripped, object_pairs_hook=_reject_duplicate_keys)
+        obj = json.loads(stripped, object_pairs_hook=_reject_duplicate_keys,
+                         parse_constant=_reject_json_constant)
     except ValueError as exc:
         raise ValidationError("the response is not valid JSON: %s" % exc)
+    except RecursionError:
+        raise ValidationError(
+            "the response nests JSON too deeply to parse")
     if not isinstance(obj, dict):
         raise ValidationError("the response is not a JSON object")
     return obj
+
+
+_INVISIBLE_CODEPOINTS = frozenset((
+    0x00AD, 0x200B, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064,
+    0xFEFF, 0xFFF9, 0xFFFA, 0xFFFB))
+
+_EXPECTED_KEYS = ("summary", "risks", "suggestions", "confidence")
+
+
+def _text_problems(value, label):
+    """Structural-safety problems of one review string ([] means safe).
+
+    Rejects control characters, invisible/zero-width/format characters and
+    isolated surrogates (which cannot even be encoded to UTF-8), plus
+    Markdown fence delimiters, so no string can alter the structure of the
+    rendered comment.
+    """
+    for char in value:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            return ["%s contains a control character (U+%04X)" % (label, code)]
+        if 0xD800 <= code <= 0xDFFF:
+            return ["%s contains an isolated surrogate (U+%04X)" % (label, code)]
+        if code in _INVISIBLE_CODEPOINTS or unicodedata.category(char) == "Cf":
+            return ["%s contains an invisible character (U+%04X)" % (label, code)]
+    if "```" in value or "~~~" in value:
+        return ["%s contains a Markdown code-fence delimiter" % label]
+    return []
+
+
+def _list_item_problems(items, key):
+    """Validate one risks/suggestions list ([] means valid)."""
+    if not isinstance(items, list) or not items:
+        return ["'%s' must be a non-empty array of strings" % key]
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            return ["'%s' contains an empty entry" % key]
+        found = _text_problems(item, "'%s' item" % key)
+        if found:
+            return found
+    return []
 
 
 def validate_structured(review):
@@ -611,6 +692,20 @@ def validate_structured(review):
     if not isinstance(review, dict):
         return ["the response is not a JSON object"]
 
+    extra = sorted(key for key in review if key not in _EXPECTED_KEYS)
+    missing = sorted(key for key in _EXPECTED_KEYS if key not in review)
+    if extra or missing:
+        detail = []
+        if extra:
+            detail.append("unexpected: %s"
+                          % ", ".join(repr(k) for k in extra))
+        if missing:
+            detail.append("missing: %s"
+                          % ", ".join(repr(k) for k in missing))
+        problems.append(
+            "the JSON object must have exactly the keys summary, risks, "
+            "suggestions, confidence (%s)" % "; ".join(detail))
+
     summary = review.get("summary")
     if not isinstance(summary, list):
         problems.append("'summary' must be an array of 2-3 sentences")
@@ -618,36 +713,50 @@ def validate_structured(review):
         if not 2 <= len(summary) <= 3:
             problems.append(
                 "'summary' must have 2 or 3 sentences, got %d" % len(summary))
-        for sentence in summary:
+        for position, sentence in enumerate(summary):
+            label = "'summary' sentence %d" % (position + 1)
             if not isinstance(sentence, str) or not sentence.strip():
                 problems.append("'summary' contains an empty entry")
                 break
-            if "\n" in sentence:
-                problems.append("'summary' contains a newline")
+            found = _text_problems(sentence, label)
+            if found:
+                problems.extend(found)
                 break
-            if not sentence.strip()[-1] in ".!?":
+            sentence = sentence.strip()
+            if sentence[-1] not in ".!?":
                 problems.append(
                     "summary sentence does not end with '.', '!' or '?'")
                 break
-            if len(re.split(r"(?<=[.!?])\s+", sentence.strip())) > 1:
+            if not re.search(r"[A-Za-z0-9]", sentence):
+                problems.append("%s has no alphanumeric content" % label)
+                break
+            if len(sentence.split()) < 2:
+                problems.append(
+                    "%s is a single word: write a real sentence" % label)
+                break
+            if re.search(r"[.!?]\S", sentence[:-1]):
+                problems.append(
+                    "%s packs sentences together without spaces "
+                    "(sentence-ending punctuation must be followed by "
+                    "whitespace or end the string)" % label)
+                break
+            if len(re.split(r"(?<=[.!?])\s+", sentence)) > 1:
                 problems.append(
                     "a summary string contains more than one sentence "
                     "(sentences are counted by '.', '!' or '?' followed by "
                     "whitespace; no abbreviations, one sentence per string)")
                 break
+            if position == 0 and re.match(r"^(#|>|[-*+]|\d+[.)])\s", sentence):
+                problems.append(
+                    "the first summary sentence starts with a Markdown "
+                    "structure delimiter")
+                break
 
-    for key, sentinel in (("risks", "None identified."), ("suggestions", "None.")):
-        items = review.get(key)
-        if not isinstance(items, list) or not items:
-            problems.append("'%s' must be a non-empty array of strings" % key)
-            continue
-        for item in items:
-            if not isinstance(item, str) or not item.strip():
-                problems.append("'%s' contains an empty entry" % key)
-                break
-            if "\n" in item:
-                problems.append("'%s' contains a newline" % key)
-                break
+    for key in ("risks", "suggestions"):
+        found = _list_item_problems(review.get(key), key)
+        if found:
+            problems.extend(found)
+            break
 
     confidence = review.get("confidence")
     if not isinstance(confidence, str) or confidence.strip().title() not in CONFIDENCE_VALUES:
@@ -748,7 +857,11 @@ def run_anthropic_api(prompt, model, timeout):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             result = json.loads(response.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:400].decode("utf-8", "replace")
+        try:
+            body = exc.read()
+        except http.client.HTTPException:
+            body = b""
+        detail = body[:400].decode("utf-8", "replace")
         raise BackendError("Anthropic API HTTP %d: %s" % (exc.code, detail))
     except (urllib.error.URLError, OSError, TimeoutError,
             http.client.HTTPException) as exc:
@@ -785,11 +898,11 @@ def generate_review(prompt, backend, model, timeout):
     last_error = None
     current_prompt = prompt
     for attempt in (1, 2):
-        if backend == "claude":
-            text = run_claude_cli(current_prompt, model, timeout)
-        else:
-            text = run_anthropic_api(current_prompt, model, timeout)
         try:
+            if backend == "claude":
+                text = run_claude_cli(current_prompt, model, timeout)
+            else:
+                text = run_anthropic_api(current_prompt, model, timeout)
             return parse_model_output(text)
         except ValidationError as exc:
             last_error = exc
@@ -808,9 +921,25 @@ def generate_review(prompt, backend, model, timeout):
 # Posting (idempotent)
 # --------------------------------------------------------------------------
 
+ACTIONS_BOT_LOGIN = "github-actions[bot]"
+
+
 def authenticated_login():
-    """Login of the authenticated GitHub identity (GET /user), or None."""
-    user = api_get_json("https://api.github.com/user")
+    """Login of the authenticated GitHub identity (GET /user).
+
+    A GitHub Action installation token (github.token) cannot call GET /user
+    (403 "Resource not accessible by integration"): in that case the
+    identity is the Actions bot, so fall back to matching previous comments
+    authored by "github-actions[bot]" instead of failing the whole post.
+    """
+    try:
+        user = api_get_json("https://api.github.com/user")
+    except FetchError as exc:
+        if "HTTP 403" in str(exc):
+            log("GET /user is not accessible with this token (installation "
+                "token); matching previous comments by %s" % ACTIONS_BOT_LOGIN)
+            return ACTIONS_BOT_LOGIN
+        raise
     if not isinstance(user, dict):
         raise FetchError("unexpected response from GitHub /user")
     return user.get("login")
@@ -819,9 +948,10 @@ def authenticated_login():
 def find_existing_review_comment(owner, repo, number):
     """Return the id of OUR previous claude-review comment on the PR, or None.
 
-    Only comments authored by the authenticated identity are considered: a
-    review comment written by another user (even one that happens to contain
-    the marker) must never be overwritten.
+    Only comments authored by the authenticated identity are considered
+    (the Actions bot when GET /user is not accessible with an installation
+    token): a review comment written by another user (even one that happens
+    to contain the marker) must never be overwritten.
     """
     login = authenticated_login()
     base = "https://api.github.com/repos/%s/%s/issues/%d/comments" % (
