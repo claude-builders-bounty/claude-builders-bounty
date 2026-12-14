@@ -10,9 +10,9 @@ Blocked patterns (Bash tool and PowerShell tool):
   * rm -rf / rm -fr / rm --recursive --force   (recursive + force removal)
   * Remove-Item -Recurse -Force and its rm/del/... aliases (PowerShell)
   * git push --force / git push -f             (--force-with-lease is allowed)
-  * DROP TABLE ...                             (through known DB clients)
-  * TRUNCATE ...                               (through known DB clients)
-  * DELETE FROM ... without a WHERE clause     (through known DB clients)
+  * DROP TABLE ...                             (DB client or bare statement)
+  * TRUNCATE ...                               (DB client or bare statement)
+  * DELETE FROM ... without a WHERE clause     (DB client or bare statement)
 
 Parsing is conservative on purpose: the dangerous text is NOT blocked when it
 only appears in comments, in quoted strings of commands that do not execute
@@ -681,6 +681,9 @@ TRUNCATE_RE = re.compile(r"\btruncate\b", re.IGNORECASE)
 DELETE_FROM_RE = re.compile(r"\bdelete\s+from\b", re.IGNORECASE)
 WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
 
+# Executables that are themselves a bare SQL statement typed into the shell.
+BARE_SQL_EXES = {"drop", "truncate", "delete"}
+
 
 def _sql_reasons_in_text(text):
     """Check one chunk of SQL text (quotes already removed)."""
@@ -773,6 +776,9 @@ def analyze_words(words, dialect, depth=0):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
             reasons.extend(sql_reasons(words))
+        elif exe_name.lower() in BARE_SQL_EXES:
+            stmt = " ".join([exe_name] + [w.text for w in rest])
+            reasons.extend(_sql_reasons_in_text(stmt))
         elif exe_name in PS_SHELLS:
             for word in shell_c_operand(rest):
                 for token_list in split_segments(tokenize(word.text, dialect)):
@@ -794,6 +800,9 @@ def analyze_words(words, dialect, depth=0):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
             reasons.extend(sql_reasons(words))
+        elif exe_name.lower() in BARE_SQL_EXES:
+            stmt = " ".join([exe_name] + [w.text for w in rest])
+            reasons.extend(_sql_reasons_in_text(stmt))
         elif exe_name in BASH_SHELLS:
             for word in shell_c_operand(rest):
                 for token_list in split_segments(tokenize(word.text, dialect)):

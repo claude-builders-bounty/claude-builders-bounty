@@ -569,5 +569,41 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(settings.read_text(encoding="utf-8"), "{broken")
 
 
+class TestBareSqlStatements(unittest.TestCase):
+    """SQL typed straight into the shell (no DB client) must be blocked too:
+    the issue lists DROP TABLE / TRUNCATE / DELETE FROM without WHERE as
+    patterns to block, not client-qualified commands only."""
+
+    def test_bare_drop_table_blocked(self):
+        self.assertTrue(blocked("DROP TABLE users"))
+        self.assertIn("sql_drop_table",
+                      reasons_for("DROP TABLE users"))
+
+    def test_bare_drop_table_if_exists_blocked(self):
+        self.assertTrue(blocked("drop table if exists analytics"))
+
+    def test_bare_truncate_blocked(self):
+        self.assertTrue(blocked("TRUNCATE logs"))
+
+    def test_bare_delete_without_where_blocked(self):
+        self.assertTrue(blocked("DELETE FROM sessions"))
+        self.assertIn("sql_delete_without_where",
+                      reasons_for("DELETE FROM sessions"))
+
+    def test_bare_delete_with_where_allowed(self):
+        self.assertFalse(blocked("DELETE FROM users WHERE id = 5"))
+
+    def test_bare_drop_index_allowed(self):
+        # The issue asks for DROP TABLE only; other DDL is out of scope.
+        self.assertFalse(blocked("DROP INDEX idx_users_email"))
+
+    def test_bare_sql_behind_wrapper(self):
+        self.assertTrue(blocked("sudo DROP TABLE users"))
+
+    def test_quoted_bare_sql_allowed(self):
+        self.assertFalse(blocked('echo "DROP TABLE users"'))
+        self.assertFalse(blocked('git commit -m "fix: avoid DROP TABLE"'))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

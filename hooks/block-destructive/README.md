@@ -13,7 +13,7 @@ that intercepts dangerous shell commands **before** they run — for both the
 | `rm` recursive + force | `rm -rf /tmp/x`, `rm -fr x`, `rm --recursive --force build/`, `sudo rm -rf /home` | flags in any order, short or long; works through `sudo`, `env`, `time`, ... |
 | `Remove-Item -Recurse -Force` (PowerShell) | `Remove-Item C:\temp -Recurse -Force`, `rm -rec -fo C:\x` | aliases `rm`, `del`, `erase`, `rd`, `rmdir`, `ri`; PowerShell abbreviations accepted |
 | `git push --force` / `-f` | `git push --force origin main`, `git -C repo push -f`, `git push -uf origin` | `--force-with-lease` is allowed on purpose (it is the safe alternative) |
-| `DROP TABLE` | `psql -c "DROP TABLE users"` | through known DB clients: `psql`, `mysql`, `mariadb`, `sqlite3`, `sqlcmd`, `osql`, `isql`, `duckdb`, `clickhouse`, `Invoke-Sqlcmd`, ... |
+| `DROP TABLE` | `psql -c "DROP TABLE users"` | through known DB clients (`psql`, `mysql`, `mariadb`, `sqlite3`, `sqlcmd`, `osql`, `isql`, `duckdb`, `clickhouse`, `Invoke-Sqlcmd`, ...), or as a bare statement typed straight into the shell |
 | `TRUNCATE` | `mysql -e "TRUNCATE TABLE logs"` | same |
 | `DELETE FROM` without `WHERE` | `sqlite3 app.db "DELETE FROM sessions"` | same |
 
