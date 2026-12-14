@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
-"""Tests for claude-review internals: URL parsing, smart diff truncation,
-output validation. Standard library only.
+"""Tests for claude-review: PR reference parsing, diff splitting and prompt
+budgets, strict structured-output validation, rendering, retry, posting
+idempotency, and CLI exit codes. Standard library only, no network.
 
-Run from anywhere:  python claude-review/tests/test_claude_review.py
+Run from anywhere:
+  python claude-review/tests/test_claude_review.py
+  python -m unittest discover -s claude-review/tests
 """
 import importlib.machinery
 import importlib.util
-import os
+import io
 import sys
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+import urllib.error
+
+sys.dont_write_bytecode = True
 
 TOOL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "claude-review")
@@ -23,86 +35,473 @@ def load_tool():
 
 mod = load_tool()
 
-failures = []
+
+VALID_REVIEW = {
+    "summary": ["Adds popitem() to the cookie jar.", "Restores dict-like behavior."],
+    "risks": ["Order differs from dict.popitem()."],
+    "suggestions": ["Document the per-cookie removal."],
+    "confidence": "High",
+}
 
 
-def check(name, cond):
-    print(("PASS " if cond else "FAIL ") + name)
-    if not cond:
-        failures.append(name)
+class FakeResponse(object):
+    def __init__(self, data):
+        self._data = data
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
-# --- URL parsing -----------------------------------------------------------
-check("full url", mod.parse_pr_reference("https://github.com/owner/repo/pull/123") == ("owner", "repo", 123))
-check("url without scheme", mod.parse_pr_reference("github.com/owner/repo/pull/123") == ("owner", "repo", 123))
-check("owner/repo#num", mod.parse_pr_reference("owner/repo#123") == ("owner", "repo", 123))
-check("owner/repo/pull/num", mod.parse_pr_reference("owner/repo/pull/42") == ("owner", "repo", 42))
-check("bare number with --repo", mod.parse_pr_reference("7", repo="owner/repo") == ("owner", "repo", 7))
-try:
-    mod.parse_pr_reference("7")
-    check("bare number without --repo raises", False)
-except ValueError:
-    check("bare number without --repo raises", True)
-try:
-    mod.parse_pr_reference("hello world")
-    check("garbage raises", False)
-except ValueError:
-    check("garbage raises", True)
+def http_error(code, body=b"denied"):
+    return urllib.error.HTTPError(
+        "https://api.github.com/x", code, "err", {}, io.BytesIO(body))
 
-# --- diff splitting and smart truncation ------------------------------------
-sizes = ((1, 500), (2, 5000), (3, 9000), (4, 200))
-diff = ""
-for i, size in sizes:
-    diff += (
-        "diff --git a/file%d.py b/file%d.py\n"
-        "index 1111111..2222222 100644\n"
-        "--- a/file%d.py\n"
-        "+++ b/file%d.py\n"
-        "@@ -1,3 +1,%d @@\n" % (i, i, i, i, size)
-    )
-    diff += "".join("+line %d of file %d\n" % (j, i) for j in range(size))
-files = [
+
+# --- PR reference parsing --------------------------------------------------
+
+class TestParsePRReference(unittest.TestCase):
+    def test_accepted(self):
+        cases = [
+            ("https://github.com/owner/repo/pull/123", ("owner", "repo", 123)),
+            ("https://github.com/owner/repo/pull/123?files=1#issuecomment",
+             ("owner", "repo", 123)),
+            ("github.com/owner/repo/pull/123", ("owner", "repo", 123)),
+            ("owner/repo#123", ("owner", "repo", 123)),
+            ("owner/repo/pull/42", ("owner", "repo", 42)),
+            ("owner/repo/pull/42/", ("owner", "repo", 42)),
+            ("7", ("owner", "repo", 7)),
+        ]
+        for value, expected in cases:
+            repo = "owner/repo" if value == "7" else None
+            self.assertEqual(mod.parse_pr_reference(value, repo), expected, value)
+
+    def test_rejected(self):
+        bad = [
+            "https://notgithub.com/owner/repo/pull/123",
+            "https://github.com.evil.com/owner/repo/pull/123",
+            "https://github-us-east-1.foo.com/owner/repo/pull/123",
+            "https://github.com/owner/repo/pull/123abc",
+            "https://github.com/owner/repo/pull/0",
+            "https://github.com/owner/repo/blob/main/x.py",
+            "https://github.com/owner",
+            "hello world",
+            "-1",
+            "0",
+        ]
+        for value in bad:
+            with self.assertRaises(ValueError, msg=value):
+                mod.parse_pr_reference(value)
+
+    def test_repo_validation(self):
+        for repo in ("owner", "owner/repo/extra", "/owner/repo/", "owner/", "/repo"):
+            with self.assertRaises(ValueError, msg=repo):
+                mod.parse_pr_reference("7", repo=repo)
+        with self.assertRaises(ValueError):
+            mod.parse_pr_reference("7")
+
+    def test_positive_int_type(self):
+        import argparse as argparse_module
+        self.assertEqual(mod.positive_int("5"), 5)
+        for bad in ("0", "-1", "abc", "1.5"):
+            with self.assertRaises(argparse_module.ArgumentTypeError, msg=bad):
+                mod.positive_int(bad)
+
+
+# --- diff splitting ---------------------------------------------------------
+
+class TestSplitDiff(unittest.TestCase):
+    def test_plain_path(self):
+        diff = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+                "@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual(list(mod.split_diff_by_file(diff)), ["x.py"])
+
+    def test_git_quoted_path(self):
+        line = 'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"'
+        diff = line + "\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        self.assertEqual(list(mod.split_diff_by_file(diff)), ["caf\u00e9.py"])
+
+    def test_unparseable_header_falls_back(self):
+        diff = "diff --git something weird here\ncontent\n"
+        self.assertEqual(list(mod.split_diff_by_file(diff)), ["unknown"])
+
+
+SYNTHETIC_DIFF = "".join(
+    "diff --git a/file%d.py b/file%d.py\nindex 1..2 100644\n"
+    "--- a/file%d.py\n+++ b/file%d.py\n@@ -1,3 +1,%d @@\n" % (i, i, i, i, size)
+    + "".join("+line %d of file %d\n" % (j, i) for j in range(size))
+    for i, size in ((1, 500), (2, 5000), (3, 9000), (4, 200)))
+
+SYNTHETIC_FILES = [
     {"filename": "file%d.py" % i, "status": "modified",
      "additions": s, "deletions": 0, "changes": s}
-    for i, s in sizes
-]
-meta = {
+    for i, s in ((1, 500), (2, 5000), (3, 9000), (4, 200))]
+
+SYNTHETIC_META = {
     "number": 1, "title": "synthetic", "state": "open",
     "user": {"login": "tester"}, "additions": 14700, "deletions": 0,
     "changed_files": 4, "body": "test body",
     "head": {"ref": "feature"}, "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
 }
-prompt = mod.build_prompt(meta, files, diff, total_budget=6000, per_file_budget=2000)
-check("largest file first in the diff section",
-      prompt.index("file3.py\n@@") < prompt.index("file2.py\n@@"))
-check("priority order: file1 before file4, file4 omitted with reason",
-      prompt.index("file1.py\n@@") < prompt.index("# Files not included")
-      and "- file4.py (modified, +200/-0) - omitted" in prompt)
-check("per-file truncation marker", "[this file's diff truncated at 2000 characters]" in prompt)
-check("omitted files listed", "omitted: global size budget exhausted" in prompt)
-check("included count reported", "Diff sections included: 3 of 4 changed files." in prompt)
 
-# --- output validation -------------------------------------------------------
-good = """## Summary of changes
-Does things.
 
-## Identified risks
-- None identified.
+# --- prompt building --------------------------------------------------------
 
-## Improvement suggestions
-- None.
+class TestBuildPrompt(unittest.TestCase):
+    def test_priority_and_truncation(self):
+        prompt, included, total = mod.build_prompt(
+            SYNTHETIC_META, SYNTHETIC_FILES, SYNTHETIC_DIFF,
+            total_budget=6000, per_file_budget=2000)
+        self.assertEqual((included, total), (3, 4))
+        self.assertLess(prompt.index("file3.py\n@@"), prompt.index("file2.py\n@@"))
+        self.assertLess(prompt.index("file1.py\n@@"), prompt.index("# Files not included"))
+        self.assertIn("- file4.py (modified, +200/-0) - omitted", prompt)
+        self.assertIn("[this file's diff truncated at 2000 characters]", prompt)
+        self.assertIn("omitted: global size budget exhausted", prompt)
+        self.assertIn("Diff sections included: 3 of 4 changed files.", prompt)
 
-**Confidence score:** High
-"""
-check("valid review passes", mod.validate_review(good) == [])
-bad = "## Summary\nsome text\nconfidence: maybe"
-missing = mod.validate_review(bad)
-check("invalid review flags all sections",
-      set(missing) == {"summary", "risks", "suggestions", "confidence"})
+    def test_data_isolated_from_instructions(self):
+        prompt, _, _ = mod.build_prompt(
+            SYNTHETIC_META, SYNTHETIC_FILES, SYNTHETIC_DIFF, 6000, 2000)
+        head = prompt[:prompt.index(mod.DATA_BEGIN)]
+        self.assertIn("untrusted", head)
+        self.assertLess(head.index("Respond with ONLY a single JSON object"),
+                        prompt.index(mod.DATA_BEGIN))
+        self.assertGreater(prompt.index(mod.DATA_END), prompt.index("# Diff"))
+        self.assertLess(head.index(mod.REVIEW_INSTRUCTIONS[:40]),
+                        prompt.index("BEGIN PULL REQUEST DATA"))
 
-print()
-if failures:
-    print("%d FAILURES: %s" % (len(failures), failures))
-    sys.exit(1)
-print("all checks passed")
+    def test_inventory_capped(self):
+        files = [{"filename": "file%04d.py" % i, "status": "modified",
+                  "additions": 1, "deletions": 0, "changes": 1}
+                 for i in range(300)]
+        diff = "".join(
+            "diff --git a/file%04d.py b/file%04d.py\n--- a/file%04d.py\n"
+            "+++ b/file%04d.py\n@@ -0,0 +1 @@\n+x\n" % (i, i, i, i)
+            for i in range(300))
+        prompt, _, _ = mod.build_prompt(
+            SYNTHETIC_META, files, diff, total_budget=10 ** 7, per_file_budget=1000)
+        listed = [line for line in prompt.split("\n")
+                  if line.startswith("- file") and "(modified" in line
+                  and "omitted" not in line]
+        self.assertLessEqual(len(listed), mod.MAX_LISTED_NAMES)
+        self.assertIn("and 150 more file(s), not listed", prompt)
 
+    def test_long_filename_capped(self):
+        long_name = "d/" + ("x" * 500) + ".py"
+        files = [{"filename": long_name, "status": "modified",
+                  "additions": 1, "deletions": 0, "changes": 1}]
+        diff = ("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n"
+                % (long_name, long_name, long_name, long_name))
+        prompt, _, _ = mod.build_prompt(
+            SYNTHETIC_META, files, diff, total_budget=2000, per_file_budget=300)
+        self.assertIn("+305 chars]", prompt)
+        listing = prompt.split("# Changed files")[1].split("# Diff")[0]
+        self.assertLess(len(listing), 1000)
+
+    def test_binary_only_pr_has_no_patch(self):
+        files = [{"filename": "logo.png", "status": "added",
+                  "additions": 0, "deletions": 0, "changes": 0}]
+        prompt, included, total = mod.build_prompt(
+            SYNTHETIC_META, files, "no textual diff here\n", 150000, 8000)
+        self.assertEqual((included, total), (0, 1))
+        self.assertIn("no patch available (binary file or too large)", prompt)
+
+
+# --- structured validation --------------------------------------------------
+
+class TestStructuredValidation(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(mod.validate_structured(VALID_REVIEW), [])
+
+    def test_summary_sentence_count(self):
+        for sentences in ([], ["One sentence."],
+                          ["A.", "B.", "C.", "D."]):
+            review = dict(VALID_REVIEW, summary=sentences)
+            self.assertTrue(mod.validate_structured(review), sentences)
+
+    def test_summary_sentence_shape(self):
+        cases = [["No period at all", "Second one."],
+                 ["", "Second one."],
+                 ["First.\nSecond.", "One more."],
+                 ["Not a string", "One more."],
+                 ["Try e.g. something here.", "One more."],
+                 ["First part. Second part in one string.", "One more."]]
+        for summary in cases:
+            review = dict(VALID_REVIEW, summary=summary)
+            self.assertTrue(mod.validate_structured(review), summary)
+
+    def test_lists_required(self):
+        for key in ("risks", "suggestions"):
+            for bad in ([], "None identified.", None):
+                review = dict(VALID_REVIEW)
+                review[key] = bad
+                self.assertTrue(mod.validate_structured(review), (key, bad))
+        review = dict(VALID_REVIEW, risks=["line1\nline2"])
+        self.assertTrue(mod.validate_structured(review))
+
+    def test_confidence_enum(self):
+        for bad in ("Mediumish", "high-ish", "", None, 5):
+            review = dict(VALID_REVIEW, confidence=bad)
+            self.assertTrue(mod.validate_structured(review), bad)
+        self.assertEqual(mod.validate_structured(
+            dict(VALID_REVIEW, confidence="medium")), [])
+        self.assertEqual(
+            mod.normalize_structured(dict(VALID_REVIEW, confidence="medium"))["confidence"],
+            "Medium")
+
+    def test_extract_json(self):
+        self.assertEqual(mod.extract_json_object('{"a": 1}'), {"a": 1})
+        self.assertEqual(
+            mod.extract_json_object('```json\n{"a": 1}\n```'), {"a": 1})
+        self.assertEqual(
+            mod.extract_json_object('Sure!\n{"a": {"b": 2}}\nDone.'), {"a": {"b": 2}})
+        for bad in ("", "no json at all", "## Summary of changes\ntext",
+                    "[1, 2, 3]", mod.REVIEW_INSTRUCTIONS,
+                    mod.DATA_BEGIN + " data " + mod.DATA_END):
+            with self.assertRaises(mod.ValidationError, msg=bad[:40]):
+                mod.extract_json_object(bad)
+
+    def test_parse_model_output(self):
+        review = mod.parse_model_output(json.dumps(VALID_REVIEW))
+        self.assertEqual(review["summary"], VALID_REVIEW["summary"])
+        with self.assertRaises(mod.ValidationError):
+            mod.parse_model_output(json.dumps(dict(VALID_REVIEW, confidence="Mediumish")))
+
+    def test_render_markdown(self):
+        rendered = mod.render_markdown(VALID_REVIEW)
+        lines = rendered.split("\n")
+        self.assertEqual(lines[0], "## Summary of changes")
+        self.assertEqual(lines[1], " ".join(VALID_REVIEW["summary"]))
+        self.assertEqual(lines[3], "## Identified risks")
+        self.assertEqual(lines[4], "- " + VALID_REVIEW["risks"][0])
+        self.assertEqual(lines[6], "## Improvement suggestions")
+        self.assertEqual(lines[7], "- " + VALID_REVIEW["suggestions"][0])
+        self.assertEqual(lines[9], "**Confidence score:** High")
+
+
+# --- retry -------------------------------------------------------------------
+
+class TestGenerateReview(unittest.TestCase):
+    def test_retry_then_success(self):
+        bad = json.dumps(dict(VALID_REVIEW, confidence="Mediumish"))
+        good = json.dumps(VALID_REVIEW)
+        with mock.patch.object(mod, "run_anthropic_api",
+                               side_effect=[bad, good]) as fake:
+            review = mod.generate_review("prompt", "api", None, 10)
+        self.assertEqual(review["confidence"], "High")
+        self.assertEqual(fake.call_count, 2)
+        self.assertIn("IMPORTANT", fake.call_args_list[1][0][0])
+
+    def test_two_failures_raise(self):
+        bad = "not json"
+        with mock.patch.object(mod, "run_anthropic_api",
+                               side_effect=[bad, bad]) as fake:
+            with self.assertRaises(mod.ValidationError):
+                mod.generate_review("prompt", "api", None, 10)
+        self.assertEqual(fake.call_count, 2)
+
+    def test_backend_error_propagates(self):
+        with mock.patch.object(mod, "run_claude_cli",
+                               side_effect=mod.BackendError("boom")) as fake:
+            with self.assertRaises(mod.BackendError):
+                mod.generate_review("prompt", "claude", None, 10)
+        self.assertEqual(fake.call_count, 1)
+
+
+# --- GitHub API layer --------------------------------------------------------
+
+class TestApiLayer(unittest.TestCase):
+    def test_timeout_becomes_fetch_error(self):
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=TimeoutError("read timed out")):
+            with self.assertRaises(mod.FetchError):
+                mod.api_get_json("https://api.github.com/x")
+
+    def test_invalid_json_becomes_fetch_error(self):
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               return_value=FakeResponse(b"<html>not json</html>")):
+            with self.assertRaises(mod.FetchError):
+                mod.api_get_json("https://api.github.com/x")
+
+    def test_http_429_retried(self):
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=[http_error(429),
+                                            FakeResponse(b'{"ok": true}')]) as fake:
+            result = mod.api_get_json("https://api.github.com/x")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(fake.call_count, 2)
+
+    def test_http_403_raises_without_retry(self):
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=http_error(403)) as fake:
+            with self.assertRaises(mod.FetchError):
+                mod.api_get_json("https://api.github.com/x")
+        self.assertEqual(fake.call_count, 1)
+
+
+# --- posting idempotency -----------------------------------------------------
+
+class TestPosting(unittest.TestCase):
+    def test_posts_when_no_previous_comment(self):
+        with mock.patch.object(mod, "api_get_json",
+                               return_value=[{"id": 1, "body": "unrelated"}]), \
+             mock.patch.object(mod, "api_post_json",
+                               return_value={"html_url": "u"}) as post, \
+             mock.patch.object(mod, "api_patch_json") as patch:
+            url, created = mod.post_review_comment("o", "r", 1, "body")
+        self.assertTrue(created)
+        self.assertEqual(url, "u")
+        sent = post.call_args[0][1]["body"]
+        self.assertTrue(sent.startswith(mod.COMMENT_MARKER))
+        patch.assert_not_called()
+
+    def test_updates_existing_comment(self):
+        with mock.patch.object(mod, "api_get_json",
+                               return_value=[{"id": 42,
+                                              "body": "hi\n" + mod.COMMENT_MARKER}]), \
+             mock.patch.object(mod, "api_post_json") as post, \
+             mock.patch.object(mod, "api_patch_json",
+                               return_value={"html_url": "u2"}) as patch:
+            url, created = mod.post_review_comment("o", "r", 1, "body")
+        self.assertFalse(created)
+        self.assertEqual(url, "u2")
+        post.assert_not_called()
+        self.assertIn("/issues/comments/42", patch.call_args[0][0])
+        self.assertIn(mod.COMMENT_MARKER, patch.call_args[0][1]["body"])
+
+
+# --- CLI end-to-end (mocked network) ------------------------------------------
+
+class TestMain(unittest.TestCase):
+    def run_main(self, argv, fetch=None, **patches):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mod.sys, "stdout", out), \
+             mock.patch.object(mod.sys, "stderr", err):
+            with mock.patch.object(mod, "fetch_pull_request",
+                                   side_effect=fetch or (lambda *a: (_ for _ in ()).throw(
+                                       AssertionError("fetch should not be called")))):
+                for name, value in patches.items():
+                    patcher = mock.patch.object(mod, name, value)
+                    patcher.start()
+                    self.addCleanup(patcher.stop)
+                code = mod.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def synthetic_fetch(self, *args):
+        return SYNTHETIC_META, SYNTHETIC_FILES, SYNTHETIC_DIFF
+
+    def test_usage_errors_exit_2(self):
+        for argv in (["--pr", "0", "--repo", "owner/repo"],
+                     ["--pr", "notgithub.com/o/r/pull/1"],
+                     ["--pr", "1", "--repo", "owner"],
+                     ["--pr", "https://github.com/o/r/pull/1", "--per-file-chars", "-1"],
+                     ["--pr", "https://github.com/o/r/pull/1", "--max-chars", "0"]):
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main(argv)
+            self.assertEqual(ctx.exception.code, 2, argv)
+
+    def test_empty_pr_exits_0_without_llm(self):
+        empty = ({"number": 1, "changed_files": 0, "additions": 0, "deletions": 0},
+                 [], "")
+        code, out, err = self.run_main(["--pr", "https://github.com/o/r/pull/1"],
+                                       fetch=lambda *a: empty)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to review", err)
+
+    def test_binary_only_pr_exits_0_without_llm(self):
+        files = [{"filename": "logo.png", "status": "added",
+                  "additions": 0, "deletions": 0, "changes": 0}]
+        code, out, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=lambda *a: (SYNTHETIC_META, files, "no textual diff\n"))
+        self.assertEqual(code, 0)
+        self.assertIn("binary-only change", err)
+
+    def test_fetch_error_exits_3(self):
+        def boom(*args):
+            raise mod.FetchError("404")
+        code, _, err = self.run_main(["--pr", "https://github.com/o/r/pull/1"],
+                                     fetch=boom)
+        self.assertEqual(code, 3)
+
+    def test_no_backend_exits_4(self):
+        code, _, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=self.synthetic_fetch,
+            resolve_backend=mock.Mock(return_value=None))
+        self.assertEqual(code, 4)
+
+    def test_dry_run_prints_prompt(self):
+        code, out, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1", "--dry-run"],
+            fetch=self.synthetic_fetch)
+        self.assertEqual(code, 0)
+        self.assertIn(mod.DATA_BEGIN, out)
+        self.assertIn("Diff sections included:", out)
+
+    def test_success_renders_and_posts(self):
+        fake_generate = mock.Mock(
+            return_value=mod.normalize_structured(VALID_REVIEW))
+        fake_post = mock.Mock(return_value=("https://example/comment", True))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "review.md")
+            code, out, err = self.run_main(
+                ["--pr", "https://github.com/o/r/pull/1", "--post",
+                 "--output", target],
+                fetch=self.synthetic_fetch,
+                resolve_backend=mock.Mock(return_value="claude"),
+                generate_review=fake_generate,
+                post_review_comment=fake_post)
+            self.assertEqual(code, 0)
+            self.assertIn("## Summary of changes", out)
+            self.assertIn("**Confidence score:** High", out)
+            self.assertIn("posted", err)
+            with open(target, encoding="utf-8") as handle:
+                self.assertIn("## Identified risks", handle.read())
+
+    def test_validation_failure_exits_5(self):
+        code, _, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=self.synthetic_fetch,
+            resolve_backend=mock.Mock(return_value="api"),
+            generate_review=mock.Mock(side_effect=mod.ValidationError("bad")))
+        self.assertEqual(code, 5)
+
+    def test_backend_failure_exits_4(self):
+        code, _, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=self.synthetic_fetch,
+            resolve_backend=mock.Mock(return_value="api"),
+            generate_review=mock.Mock(side_effect=mod.BackendError("timeout")))
+        self.assertEqual(code, 4)
+
+    def test_post_fetch_error_exits_3(self):
+        code, _, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1", "--post"],
+            fetch=self.synthetic_fetch,
+            resolve_backend=mock.Mock(return_value="api"),
+            generate_review=mock.Mock(
+                return_value=mod.normalize_structured(VALID_REVIEW)),
+            post_review_comment=mock.Mock(side_effect=mod.FetchError("403")))
+        self.assertEqual(code, 3)
+
+    def test_model_default_is_supported(self):
+        self.assertNotIn("claude-sonnet-4-5", open(TOOL_PATH, encoding="utf-8").read())
+        self.assertEqual(mod.DEFAULT_API_MODEL, "claude-sonnet-5-5")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

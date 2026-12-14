@@ -1,26 +1,49 @@
-# Claude Code PR review - posts a structured Markdown review comment on every pull request.
+# Claude PR review - posts a structured Markdown review comment on pull requests.
 #
 # Required secret:
-#   ANTHROPIC_API_KEY  - Anthropic API key used by the claude-review tool (backend: api)
+#   ANTHROPIC_API_KEY  - Anthropic API key used by the claude-review tool
+#                        (--backend api). Without it the review step fails and
+#                        no comment is posted (the check stays green).
 #
 # Notes:
-#   * The workflow uses the default GITHUB_TOKEN (pull-requests: write) to post
-#     the review comment. For pull requests opened from a fork, GitHub issues a
-#     read-only token, so posting needs a token with write access (e.g. a
-#     repository secret like PR_TOKEN wired into GITHUB_TOKEN).
-#   * A failed review never blocks the PR: the step keeps running and the
-#     tool exits non-zero only for its own errors, with `continue-on-error`
-#     keeping the check green-by-default for forks without secrets.
+#   * The model is configurable: the default below is claude-sonnet-5-5
+#     (claude-sonnet-4-5 was retired by Anthropic on 2026-11-30); the
+#     workflow_dispatch input "model" overrides it for manual runs.
+#   * The workflow uses the default GITHUB_TOKEN with pull-requests: write.
+#     For pull requests opened from a fork GitHub issues a read-only token,
+#     so the workflow detects fork PRs and skips posting (the review is still
+#     generated and uploaded as an artifact). To allow posting on fork PRs,
+#     wire a write-capable token from a repository secret into GITHUB_TOKEN.
+#   * Event data (PR URL) is passed through environment variables, never
+#     interpolated into the shell script. The claude-review tool separates
+#     model instructions from untrusted pull request data inside the prompt.
+#   * A failed review never blocks the PR: continue-on-error keeps the check
+#     green-by-default for forks without secrets.
 
 name: Claude PR review
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_url:
+        description: "Pull request URL to review (needed for manual runs)"
+        type: string
+        default: ""
+      model:
+        description: "Anthropic model used for the review"
+        type: string
+        default: "claude-sonnet-5-5"
 
 permissions:
   contents: read
   pull-requests: write
+
+env:
+  CLAUDE_REVIEW_MODEL: ${{ inputs.model || 'claude-sonnet-5-5' }}
+  PR_URL: ${{ inputs.pr_url || github.event.pull_request.html_url }}
+  IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
 
 jobs:
   review:
@@ -35,17 +58,23 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Review the pull request and post the comment
+      - name: Review the pull request
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python claude-review/claude-review \
-            --pr "${{ github.event.pull_request.html_url }}" \
-            --backend api \
-            --output review.md \
-            --post \
-            --header "> 🤖 Automated AI review by claude-review - please verify before acting on it."
+          set -eu
+          if [ -z "${PR_URL:-}" ]; then
+            echo "::error::No pull request URL: run from a pull_request event or set the pr_url input."
+            exit 2
+          fi
+          args=(--pr "$PR_URL" --backend api --model "$CLAUDE_REVIEW_MODEL" --output review.md)
+          if [ "${IS_FORK:-}" = "True" ]; then
+            echo "Pull request is from a fork: GITHUB_TOKEN is read-only, generating the review without posting."
+          else
+            args+=(--post --header "> Automated AI review by claude-review - please verify before acting on it.")
+          fi
+          python claude-review/claude-review "${args[@]}"
 
       - name: Upload the review as an artifact
         if: always()

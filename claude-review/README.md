@@ -3,8 +3,11 @@
 AI code review for GitHub pull requests, from the CLI (or a GitHub Action).
 
 `claude-review` takes a pull request URL, fetches the PR metadata and diff
-from the GitHub REST API, builds a structured review prompt, and asks Claude
-to produce a **structured Markdown review comment**:
+from the GitHub REST API, builds a review prompt, and asks Claude to answer
+with a **strict JSON structure**: 2-3 summary sentences, a risk list, a
+suggestion list and an enumerated confidence score. Python validates that
+structure and renders the final Markdown comment, so the required format is
+guaranteed by the tool itself:
 
 ```markdown
 ## Summary of changes
@@ -19,11 +22,14 @@ to produce a **structured Markdown review comment**:
 **Confidence score:** Low | Medium | High
 ```
 
-The output is validated before it is shown or posted: if the model misses a
-required section, the tool automatically retries once with a corrective
-instruction, and exits with a clear error if the output is still invalid.
+The model never writes the Markdown directly, so malformed reviews (wrong
+section order, empty sections, invalid confidence values, prose instead of
+JSON) are rejected: the tool retries once with a corrective instruction and
+exits with a clear error if the output is still invalid. Model instructions
+and pull request data are kept separate in the prompt: the PR content sits
+between explicit BEGIN/END markers and is labelled untrusted.
 
-Submission for [issue #4](../issues/4) (claude-builders-bounty).
+Submission for [issue #4](https://github.com/claude-builders-bounty/claude-builders-bounty/issues/4) (claude-builders-bounty).
 
 ---
 
@@ -42,28 +48,42 @@ The backend is auto-detected: the Claude Code CLI is preferred when present,
 otherwise the API backend if `ANTHROPIC_API_KEY` is set. Force one with
 `--backend claude` or `--backend api`.
 
-## Setup
+## Installation
 
-No installation step is required. From the repository root:
+The tool is a single self-contained Python script. From the repository root
+you can always run it as:
 
 ```sh
-# Claude Code backend (default when `claude` is on PATH)
 python claude-review/claude-review --pr https://github.com/owner/repo/pull/123
-
-# Anthropic API backend
-ANTHROPIC_API_KEY=sk-ant-... python claude-review/claude-review \
-    --pr https://github.com/owner/repo/pull/123 --backend api
 ```
 
-You can also make it directly executable and put it on your PATH:
+To get a `claude-review` command directly on your PATH:
+
+**macOS / Linux**
 
 ```sh
-chmod +x claude-review/claude-review          # macOS / Linux
+chmod +x claude-review/claude-review
+mkdir -p ~/.local/bin
 cp claude-review/claude-review ~/.local/bin/claude-review
 claude-review --pr https://github.com/owner/repo/pull/123
 ```
 
-On Windows run it with `python claude-review\claude-review ...`.
+(or symlink it instead of copying, so git updates are picked up:
+`ln -s "$PWD/claude-review/claude-review" ~/.local/bin/claude-review`)
+
+**Windows (PowerShell)**
+
+```powershell
+# one-off profile alias
+Set-Content -Path $PROFILE -Value 'function claude-review { python "C:\path\to\repo\claude-review\claude-review" @args }' -Append
+```
+
+or copy the script to a folder on your PATH as `claude-review.cmd` containing
+`@python "%~dp0\claude-review" %*` (adjusting the path), then run
+`claude-review --pr ...`.
+
+There is nothing to pip-install: the script has no third-party dependencies
+(`pipx` is not needed).
 
 ## Usage
 
@@ -71,12 +91,15 @@ On Windows run it with `python claude-review\claude-review ...`.
 claude-review --pr URL [options]
 ```
 
-Accepted PR reference formats:
+Accepted PR reference formats (only the `github.com` host is accepted; query
+strings and fragments are ignored):
 
 - `https://github.com/owner/repo/pull/123`
+- `github.com/owner/repo/pull/123`
 - `owner/repo#123`
 - `owner/repo/pull/123`
-- `123` together with `--repo owner/repo`
+- `123` together with `--repo owner/repo` (the repo must be exactly two
+  components, `owner/repo`)
 
 ### Options
 
@@ -85,23 +108,23 @@ Accepted PR reference formats:
 | `--pr URL` | Pull request to review (required). |
 | `--repo owner/repo` | Repository to use when `--pr` is a bare number. |
 | `--backend {auto,claude,api}` | Force the LLM backend (default: `auto` detection). |
-| `--model MODEL` | Model for the API backend (default `claude-sonnet-4-5`) or for the Claude CLI. |
+| `--model MODEL` | Model for the API backend (default `claude-sonnet-5-5`; the previous `claude-sonnet-4-5` was retired on 2026-11-30) or for the Claude CLI. |
 | `--dry-run` | Print the constructed prompt and exit; calls no LLM. Useful to inspect what the model will see. |
-| `--post` | Post the review as a comment on the PR (needs `gh auth` or `GITHUB_TOKEN`). |
+| `--post` | Post the review as a comment on the PR (needs `gh auth` or `GITHUB_TOKEN`). Idempotent: a previous `claude-review` comment is updated, not duplicated. |
 | `--header TEXT` | Header line prepended when posting with `--post`. |
 | `--output PATH` | Also write the review to a file. |
-| `--max-chars N` | Global diff budget in characters (default 150000). |
-| `--per-file-chars N` | Per-file diff cap in characters (default 8000). |
-| `--timeout SECONDS` | LLM call timeout (default 300). |
+| `--max-chars N` | Global diff budget in characters (positive integer, default 150000). |
+| `--per-file-chars N` | Per-file diff cap in characters (positive integer, default 8000). |
+| `--timeout SECONDS` | LLM call timeout (positive integer, default 300). |
 
 ### Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success |
-| 2 | Usage error (bad PR reference, unwritable output file) |
-| 3 | GitHub fetch error (network, 404, rate limit, posting failure) |
-| 4 | LLM backend error (no backend available, timeout, empty response) |
+| 0 | Success (also for PRs with no reviewable content: empty or binary-only diffs, no LLM call) |
+| 2 | Usage error (bad PR reference, non-positive `--max-chars`/`--per-file-chars`/`--timeout`, unwritable output file) |
+| 3 | GitHub fetch error (network, timeouts, 404, rate limit, posting failure) |
+| 4 | LLM backend error (no backend available, missing API key, timeout, empty response) |
 | 5 | Review output failed validation even after the automatic retry |
 
 ## Large pull requests
@@ -117,22 +140,41 @@ Diff truncation is smart, not naive:
   section with their stats and the reason, so the reviewer knows what was
   left out. Binary files and files without a patch (e.g. generated lockfile
   changes) are reported the same way.
+- File name lists are capped too: at most 150 names per section (then a
+  "... and N more file(s), not listed" line) and each name truncated to 200
+  characters, so even 3000-file PRs keep the prompt inside the budget.
+- A PR that is empty or changes only binary files exits 0 with a message and
+  no LLM call.
 
 ## GitHub Action
 
-A ready-to-use workflow lives at [`.github/workflows/claude-review.yml`](../.github/workflows/claude-review.yml).
+A ready-to-use workflow lives at
+[`.github/workflows/claude-review.yml`](https://github.com/claude-builders-bounty/claude-builders-bounty/blob/opire/bounty-4-claude-review/.github/workflows/claude-review.yml).
 It runs on every `pull_request` event, reviews the PR with the Anthropic API
 backend and posts the result as a comment. To use it in your repository:
 
 1. Copy the workflow into `.github/workflows/`.
 2. Add an `ANTHROPIC_API_KEY` repository secret.
-3. Make sure the workflow has `pull-requests: write` permission. Note that
-   for PRs opened **from a fork**, GitHub issues a read-only token by
-   default, so posting will fail unless you provide a write-capable token
-   (the workflow is documented for this case).
+3. The model defaults to `claude-sonnet-5-5` and can be overridden per run
+   with the `workflow_dispatch` input `model` (or by editing the workflow
+   `env.CLAUDE_REVIEW_MODEL`).
+4. The workflow already sets explicit permissions
+   (`contents: read`, `pull-requests: write`). For PRs opened **from a
+   fork**, GitHub issues a read-only token, so the workflow detects fork PRs
+   and skips posting - the review is still generated and uploaded as an
+   artifact. To allow posting on fork PRs, provide a write-capable token
+   from a repository secret wired into `GITHUB_TOKEN`.
 
-The review step is `continue-on-error`, so a missing secret or a failed
-review never blocks a pull request.
+Event data (the PR URL) reaches the tool through environment variables, not
+by shell interpolation, and the review step is `continue-on-error`, so a
+missing secret or a failed review never blocks a pull request.
+
+## Claude Code sub-agent
+
+The same review is available natively inside Claude Code as a sub-agent:
+[`.claude/agents/claude-review.md`](https://github.com/claude-builders-bounty/claude-builders-bounty/blob/opire/bounty-4-claude-review/.claude/agents/claude-review.md).
+It mirrors the CLI behaviour (same output contract, same validation rules,
+same untrusted-data separation).
 
 ## Examples
 
@@ -146,4 +188,3 @@ Real reviews generated by this tool on real open pull requests are in
 
 Both were produced with `--backend claude` (Claude Code CLI) on 2026-12-14.
 See [`examples/README.md`](examples/README.md) for the exact commands.
-

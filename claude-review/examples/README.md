@@ -21,5 +21,15 @@ python claude-review/claude-review \
     --output claude-review/examples/psf-requests-pr-7513-review.md
 ```
 
-These files are the unmodified stdout of the tool; the tool validated each
-output (all four required sections present) before writing them.
+How the format is guaranteed: the model answers with a strict JSON structure
+(an array of exactly 2-3 summary sentences, risk and suggestion lists, and an
+enumerated `Low`/`Medium`/`High` confidence). The CLI validates that
+structure - rejecting extra or missing sentences, empty lists, invalid
+confidence values and prose instead of JSON - and renders the Markdown
+comment itself. Both files below passed that validation; each summary is
+exactly 3 sentences, counted with `re.split(r"(?<=\.)\s+", summary)`.
+
+The technical claims in these reviews were checked against the real diffs:
+expressjs/express#7626 (head `4ccd3d8`, 2 files, +131/-2, seven new tests in
+`test/app.render.js`) and psf/requests#7513 (head `254195e`, 2 files, +58/-0,
+three new tests in `tests/test_requests.py`).
