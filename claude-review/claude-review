@@ -29,6 +29,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -87,10 +88,11 @@ fences, matching exactly this contract:
 Contract rules (validated automatically; invalid output is rejected):
 - "summary": an array of EXACTLY 2 or 3 strings. Each string is one complete
   sentence ending with ".", "!" or "?" and describing what this pull request
-  does and why. No newlines, and no period followed by a space inside the
-  sentence (no abbreviations like "e.g. " or "i.e. ", and never two sentences
-  in one string): sentences are counted by periods, so this is a hard
-  requirement: 1, 4 or more sentences are invalid.
+  does and why. No newlines, and no sentence-ending punctuation followed by
+  a space inside the string (no abbreviations like "e.g. " or "i.e. ", and
+  never two sentences in one string): sentences are counted by '.', '!'
+  and '?', so this is a hard requirement: 1, 4 or more sentences are
+  invalid.
 - "risks": an array of 1 or more non-empty strings (bulleted-list items, one
   idea each, no newlines): correctness, security, performance or compatibility
   risks, referencing file names from the diff. If there are none, use exactly
@@ -101,7 +103,10 @@ Contract rules (validated automatically; invalid output is rejected):
 - "confidence": exactly one of "Low", "Medium", "High" - your confidence in
   this review.
 - Focus on correctness, security, breaking changes, edge cases and test
-  coverage. Do not wrap the JSON in code fences.
+  coverage.
+- The response must be the bare JSON object and nothing else: no code
+  fences, no prose before or after it, exactly one JSON object, and no
+  duplicate keys.
 """
 
 DATA_BEGIN = "==================== BEGIN PULL REQUEST DATA ===================="
@@ -272,7 +277,8 @@ def _api_call(url, method="GET", payload=None,
                 time.sleep(2 * attempt)
                 continue
             raise FetchError("%s HTTP %d for %s: %s" % (label, exc.code, url, detail))
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError,
+                http.client.HTTPException) as exc:
             last_error = FetchError(
                 "network error for %s (attempt %d/%d): %s" % (url, attempt, attempts, exc))
             if attempt < attempts:
@@ -385,16 +391,47 @@ def _split_diff_header(first_line):
     return side[2:] if side.startswith("b/") else side
 
 
-def split_diff_by_file(diff_text):
-    """Split a unified diff into per-file sections keyed by the b/ path."""
+def _match_known_path(first_line, known_names):
+    """Match a 'diff --git' header against known filenames.
+
+    Needed because git does not quote paths containing spaces
+    ("diff --git a/foo bar.py b/foo bar.py"), so the strict header pattern
+    cannot parse them. The authoritative filenames come from the GitHub API
+    files list.
+    """
+    for name in sorted(known_names, key=len, reverse=True):
+        if first_line.endswith(" b/" + name) or first_line.endswith('" b/' + name + '"'):
+            return name
+    return None
+
+
+def _chunk_is_binary(chunk):
+    """True when a diff section carries no textual patch (a real binary diff)."""
+    if "@@" in chunk:
+        return False
+    return ("GIT binary patch" in chunk
+            or "Binary files " in chunk
+            or chunk.split("\n", 1)[0].strip() == "unknown")
+
+
+def split_diff_by_file(diff_text, known_names=None):
+    """Split a unified diff into per-file sections keyed by the b/ path.
+
+    known_names (the GitHub API filenames) is used to disambiguate paths the
+    strict header pattern cannot parse, such as names containing spaces.
+    """
+    known = [name for name in (known_names or []) if name]
     sections = {}
     matches = list(DIFF_FILE_SPLIT.finditer(diff_text))
     for index, match in enumerate(matches):
         start = match.start()
         end = matches[index + 1].start() if index + 1 < len(matches) else len(diff_text)
         chunk = diff_text[start:end]
-        path = _split_diff_header(chunk.split("\n", 1)[0]) or "unknown"
-        sections[path] = chunk
+        first_line = chunk.split("\n", 1)[0]
+        path = _split_diff_header(first_line)
+        if known and (path is None or path not in known):
+            path = _match_known_path(first_line, known) or path
+        sections[path or "unknown"] = chunk
     return sections
 
 
@@ -429,8 +466,6 @@ def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_bud
     capped individually, with a global budget; filenames are listed with a
     hard cap on how many are shown. Returns (prompt_text, included, total).
     """
-    file_sections = split_diff_by_file(diff_text)
-
     stats = []
     for entry in files:
         stats.append((
@@ -439,8 +474,11 @@ def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_bud
             int(entry.get("additions", 0) or 0),
             int(entry.get("deletions", 0) or 0),
             int(entry.get("changes", 0) or 0),
+            bool(entry.get("patch")),
         ))
     stats.sort(key=lambda item: item[4], reverse=True)
+    file_sections = split_diff_by_file(
+        diff_text, known_names=[item[0] for item in stats])
 
     lines = []
     lines.append("# Pull request metadata")
@@ -468,12 +506,20 @@ def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_bud
     budget = total_budget
     included = 0
     omitted = []
-    for name, status, adds, dels, changes in stats:
+    for name, status, adds, dels, changes, has_patch in stats:
         chunk = file_sections.get(name)
         if chunk is None:
-            omitted.append((name, status, adds, dels,
-                            "no patch available (binary file or too large)"))
+            if not has_patch:
+                reason = "binary file (the API provides no patch for it)"
+            else:
+                reason = "no matching section in the diff for this path"
+            omitted.append((name, status, adds, dels, reason))
             continue
+        if "@@" not in chunk:
+            if _chunk_is_binary(chunk):
+                omitted.append((name, status, adds, dels,
+                                "binary file (no textual patch in the diff)"))
+                continue
         if budget <= 0:
             omitted.append((name, status, adds, dels, "omitted: global size budget exhausted"))
             continue
@@ -517,12 +563,21 @@ def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_bud
 _FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*$")
 
 
-def extract_json_object(text):
-    """Extract the single JSON object a model was asked to return.
+def _reject_duplicate_keys(pairs):
+    """json.loads object_pairs_hook: refuse objects with duplicate keys."""
+    keys = [key for key, _ in pairs]
+    duplicates = sorted({key for key in keys if keys.count(key) > 1})
+    if duplicates:
+        raise ValueError("duplicate JSON keys: %s" % ", ".join(duplicates))
+    return dict(pairs)
 
-    Accepts bare JSON or one wrapped in a code fence. Raises ValidationError
-    when there is no parsable JSON object, or when the model echoed the
-    instructions instead of answering.
+
+def extract_json_object(text):
+    """Extract the single bare JSON object a model was asked to return.
+
+    Strict on purpose: the response must be exactly one JSON object. Prose
+    around it, code fences, a second JSON object, duplicate keys and arrays
+    are all rejected so a malformed review can never slip through.
     """
     stripped = text.strip()
     if not stripped:
@@ -533,23 +588,21 @@ def extract_json_object(text):
         raise ValidationError("the model echoed the pull request data instead of answering")
 
     lines = stripped.split("\n")
-    if lines and _FENCE_RE.match(lines[0]):
-        body = []
-        for line in lines[1:]:
-            if _FENCE_RE.match(line):
-                break
-            body.append(line)
-        stripped = "\n".join(body).strip()
-
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"\{", stripped):
-        try:
-            obj, end = decoder.raw_decode(stripped, match.start())
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-    raise ValidationError("no parsable JSON object found in the model response")
+    if any(_FENCE_RE.match(line) for line in lines[:1] + lines[-1:]):
+        raise ValidationError(
+            "the response is wrapped in a code fence; reply with the bare "
+            "JSON object only")
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        raise ValidationError(
+            "the response is not a single bare JSON object (no prose, no "
+            "code fences, no extra objects)")
+    try:
+        obj = json.loads(stripped, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as exc:
+        raise ValidationError("the response is not valid JSON: %s" % exc)
+    if not isinstance(obj, dict):
+        raise ValidationError("the response is not a JSON object")
+    return obj
 
 
 def validate_structured(review):
@@ -576,11 +629,11 @@ def validate_structured(review):
                 problems.append(
                     "summary sentence does not end with '.', '!' or '?'")
                 break
-            if len(re.split(r"(?<=\.)\s+", sentence.strip())) > 1:
+            if len(re.split(r"(?<=[.!?])\s+", sentence.strip())) > 1:
                 problems.append(
-                    "a summary sentence contains an internal period followed "
-                    "by a space (no abbreviations or mid-sentence file "
-                    "extensions); rephrase it")
+                    "a summary string contains more than one sentence "
+                    "(sentences are counted by '.', '!' or '?' followed by "
+                    "whitespace; no abbreviations, one sentence per string)")
                 break
 
     for key, sentinel in (("risks", "None identified."), ("suggestions", "None.")):
@@ -697,10 +750,15 @@ def run_anthropic_api(prompt, model, timeout):
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:400].decode("utf-8", "replace")
         raise BackendError("Anthropic API HTTP %d: %s" % (exc.code, detail))
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, OSError, TimeoutError,
+            http.client.HTTPException) as exc:
         raise BackendError("Anthropic API network error: %s" % exc)
     except ValueError as exc:
         raise BackendError("Anthropic API returned invalid JSON: %s" % exc)
+    if result.get("stop_reason") == "max_tokens":
+        raise ValidationError(
+            "the Anthropic API stopped at max_tokens: the response may be "
+            "incomplete even if it looks like valid JSON")
     chunks = [block.get("text", "") for block in result.get("content", [])
               if isinstance(block, dict) and block.get("type") == "text"]
     output = "\n".join(chunks).strip()
@@ -750,8 +808,22 @@ def generate_review(prompt, backend, model, timeout):
 # Posting (idempotent)
 # --------------------------------------------------------------------------
 
+def authenticated_login():
+    """Login of the authenticated GitHub identity (GET /user), or None."""
+    user = api_get_json("https://api.github.com/user")
+    if not isinstance(user, dict):
+        raise FetchError("unexpected response from GitHub /user")
+    return user.get("login")
+
+
 def find_existing_review_comment(owner, repo, number):
-    """Return the id of an existing claude-review comment on the PR, or None."""
+    """Return the id of OUR previous claude-review comment on the PR, or None.
+
+    Only comments authored by the authenticated identity are considered: a
+    review comment written by another user (even one that happens to contain
+    the marker) must never be overwritten.
+    """
+    login = authenticated_login()
     base = "https://api.github.com/repos/%s/%s/issues/%d/comments" % (
         owner, repo, number)
     page = 1
@@ -760,7 +832,12 @@ def find_existing_review_comment(owner, repo, number):
         if not isinstance(comments, list):
             raise FetchError("unexpected comments response for PR #%d" % number)
         for comment in comments:
-            if isinstance(comment, dict) and COMMENT_MARKER in (comment.get("body") or ""):
+            if not isinstance(comment, dict):
+                continue
+            if COMMENT_MARKER not in (comment.get("body") or ""):
+                continue
+            author = (comment.get("user") or {}).get("login")
+            if login is not None and author == login:
                 return comment.get("id")
         if len(comments) < 100:
             return None
@@ -869,8 +946,16 @@ def main(argv=None):
         meta, files, diff_text, args.max_chars, args.per_file_chars)
 
     if total and not included:
-        log("the pull request changes %d file(s) but none of them has a text "
-            "patch (binary-only change); nothing reviewable (no LLM call)" % total)
+        if ("GIT binary patch" in diff_text
+                or "Binary files " in diff_text
+                or not split_diff_by_file(diff_text)):
+            log("the pull request changes %d file(s) but none of them has a "
+                "text patch (binary-only change); nothing reviewable "
+                "(no LLM call)" % total)
+        else:
+            log("the pull request changes %d file(s) but none of their diff "
+                "sections could be matched to a reviewable text patch; "
+                "nothing reviewable (no LLM call)" % total)
         return EXIT_OK
 
     if args.dry_run:

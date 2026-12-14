@@ -2,8 +2,11 @@
 #
 # Required secret:
 #   ANTHROPIC_API_KEY  - Anthropic API key used by the claude-review tool
-#                        (--backend api). Without it the review step fails and
-#                        no comment is posted (the check stays green).
+#                        (--backend api). If the secret is not set the review
+#                        step skips with a clear warning and exits 0: the PR
+#                        is never blocked. Repository secrets are NOT passed
+#                        to workflows triggered by forks, so on fork PRs the
+#                        review is skipped unless you add the key another way.
 #
 # Notes:
 #   * The model is configurable: the default below is claude-sonnet-5-5
@@ -11,14 +14,18 @@
 #     workflow_dispatch input "model" overrides it for manual runs.
 #   * The workflow uses the default GITHUB_TOKEN with pull-requests: write.
 #     For pull requests opened from a fork GitHub issues a read-only token,
-#     so the workflow detects fork PRs and skips posting (the review is still
-#     generated and uploaded as an artifact). To allow posting on fork PRs,
-#     wire a write-capable token from a repository secret into GITHUB_TOKEN.
+#     so the workflow detects fork PRs (GitHub renders booleans as lowercase
+#     "true"/"false") and skips posting: the review is still generated and
+#     uploaded as an artifact. To allow posting on fork PRs, wire a
+#     write-capable token from a repository secret into GITHUB_TOKEN.
+#   * The checkout does not persist credentials (persist-credentials: false):
+#     the merge commit of the pull request is never written back anywhere;
+#     the only write is the review comment through the API.
 #   * Event data (PR URL) is passed through environment variables, never
 #     interpolated into the shell script. The claude-review tool separates
 #     model instructions from untrusted pull request data inside the prompt.
-#   * A failed review never blocks the PR: continue-on-error keeps the check
-#     green-by-default for forks without secrets.
+#   * Only the review step is continue-on-error, so a failed review never
+#     blocks the PR, while checkout/setup problems still fail visibly.
 
 name: Claude PR review
 
@@ -48,10 +55,11 @@ env:
 jobs:
   review:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -59,6 +67,7 @@ jobs:
           python-version: "3.11"
 
       - name: Review the pull request
+        continue-on-error: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -68,8 +77,12 @@ jobs:
             echo "::error::No pull request URL: run from a pull_request event or set the pr_url input."
             exit 2
           fi
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::warning::ANTHROPIC_API_KEY is not set (forks never receive repository secrets); skipping the review. Add the secret to enable it."
+            exit 0
+          fi
           args=(--pr "$PR_URL" --backend api --model "$CLAUDE_REVIEW_MODEL" --output review.md)
-          if [ "${IS_FORK:-}" = "True" ]; then
+          if [ "${IS_FORK:-}" = "true" ]; then
             echo "Pull request is from a fork: GITHUB_TOKEN is read-only, generating the review without posting."
           else
             args+=(--post --header "> Automated AI review by claude-review - please verify before acting on it.")

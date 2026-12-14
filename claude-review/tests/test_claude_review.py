@@ -10,6 +10,10 @@ Run from anywhere:
 import importlib.machinery
 import importlib.util
 import io
+import json
+import os
+import shutil
+import subprocess
 import sys
 import json
 import os
@@ -34,6 +38,12 @@ def load_tool():
 
 
 mod = load_tool()
+
+# Real `git diff` output: git does NOT quote paths with spaces, it quotes
+# non-ASCII paths, and it prints "Binary files ... differ" for binaries.
+REAL_GIT_DIFF = ("diff --git \"a/caf\\303\\251.py\" \"b/caf\\303\\251.py\"\nindex 7898192..6178079 100644\n--- \"a/caf\\303\\251.py\"\n+++ \"b/caf\\303\\251.py\"\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/foo bar.py b/foo bar.py\nindex a29bdeb..7686dc4 100644\n--- a/foo bar.py\t\n+++ b/foo bar.py\t\n@@ -1 +1 @@\n-line1\n+line1 changed\ndiff --git a/logo.bin b/logo.bin\nindex bfa7018..ffd1eec 100644\nBinary files a/logo.bin and b/logo.bin differ\n")
+WORKFLOW_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), ".github", "workflows", "claude-review.yml")
 
 
 VALID_REVIEW = {
@@ -210,7 +220,7 @@ class TestBuildPrompt(unittest.TestCase):
         prompt, included, total = mod.build_prompt(
             SYNTHETIC_META, files, "no textual diff here\n", 150000, 8000)
         self.assertEqual((included, total), (0, 1))
-        self.assertIn("no patch available (binary file or too large)", prompt)
+        self.assertIn("binary file (the API provides no patch for it)", prompt)
 
 
 # --- structured validation --------------------------------------------------
@@ -231,7 +241,9 @@ class TestStructuredValidation(unittest.TestCase):
                  ["First.\nSecond.", "One more."],
                  ["Not a string", "One more."],
                  ["Try e.g. something here.", "One more."],
-                 ["First part. Second part in one string.", "One more."]]
+                 ["First part. Second part in one string.", "One more."],
+                 ["One! Two!", "Three? Four."],
+                 ["Well done! Really?", "One more."]]
         for summary in cases:
             review = dict(VALID_REVIEW, summary=summary)
             self.assertTrue(mod.validate_structured(review), summary)
@@ -255,23 +267,39 @@ class TestStructuredValidation(unittest.TestCase):
             mod.normalize_structured(dict(VALID_REVIEW, confidence="medium"))["confidence"],
             "Medium")
 
-    def test_extract_json(self):
+    def test_extract_json_accepts_only_bare_object(self):
         self.assertEqual(mod.extract_json_object('{"a": 1}'), {"a": 1})
-        self.assertEqual(
-            mod.extract_json_object('```json\n{"a": 1}\n```'), {"a": 1})
-        self.assertEqual(
-            mod.extract_json_object('Sure!\n{"a": {"b": 2}}\nDone.'), {"a": {"b": 2}})
-        for bad in ("", "no json at all", "## Summary of changes\ntext",
-                    "[1, 2, 3]", mod.REVIEW_INSTRUCTIONS,
-                    mod.DATA_BEGIN + " data " + mod.DATA_END):
-            with self.assertRaises(mod.ValidationError, msg=bad[:40]):
-                mod.extract_json_object(bad)
+        self.assertEqual(mod.extract_json_object('  {"a": 1}\n'), {"a": 1})
+
+    def test_extract_json_rejects_every_sloppy_form(self):
+        bad = [
+            "", "no json at all", "## Summary of changes\ntext",
+            "[1, 2, 3]",
+            '[{"summary": ["One."]}]',
+            '```json\n{"a": 1}\n```',
+            '```\n{"a": 1}\n```',
+            'Sure!\n{"a": {"b": 2}}\nDone.',
+            '{"a": 1}\n{"b": 2}',
+            '{"a": 1} {"b": 2}',
+            '{"a": 1, "a": 2}',
+            '{"summary": ["One."], "summary": ["Two."]}',
+            '{"a": 1,}',
+            mod.REVIEW_INSTRUCTIONS,
+            mod.DATA_BEGIN + " data " + mod.DATA_END,
+        ]
+        for value in bad:
+            with self.assertRaises(mod.ValidationError, msg=value[:40]):
+                mod.extract_json_object(value)
 
     def test_parse_model_output(self):
         review = mod.parse_model_output(json.dumps(VALID_REVIEW))
         self.assertEqual(review["summary"], VALID_REVIEW["summary"])
         with self.assertRaises(mod.ValidationError):
             mod.parse_model_output(json.dumps(dict(VALID_REVIEW, confidence="Mediumish")))
+
+    def test_summary_accepts_bang_and_question_endings(self):
+        review = dict(VALID_REVIEW, summary=["Fixed it!", "Coverage good?"])
+        self.assertEqual(mod.validate_structured(review), [])
 
     def test_render_markdown(self):
         rendered = mod.render_markdown(VALID_REVIEW)
@@ -357,7 +385,8 @@ class TestApiLayer(unittest.TestCase):
 class TestPosting(unittest.TestCase):
     def test_posts_when_no_previous_comment(self):
         with mock.patch.object(mod, "api_get_json",
-                               return_value=[{"id": 1, "body": "unrelated"}]), \
+                               side_effect=[{"login": "bot"},
+                                            [{"id": 1, "body": "unrelated"}]]), \
              mock.patch.object(mod, "api_post_json",
                                return_value={"html_url": "u"}) as post, \
              mock.patch.object(mod, "api_patch_json") as patch:
@@ -369,9 +398,10 @@ class TestPosting(unittest.TestCase):
         patch.assert_not_called()
 
     def test_updates_existing_comment(self):
+        comments = [{"id": 42, "body": "hi\n" + mod.COMMENT_MARKER,
+                     "user": {"login": "bot"}}]
         with mock.patch.object(mod, "api_get_json",
-                               return_value=[{"id": 42,
-                                              "body": "hi\n" + mod.COMMENT_MARKER}]), \
+                               side_effect=[{"login": "bot"}, comments]), \
              mock.patch.object(mod, "api_post_json") as post, \
              mock.patch.object(mod, "api_patch_json",
                                return_value={"html_url": "u2"}) as patch:
@@ -381,6 +411,36 @@ class TestPosting(unittest.TestCase):
         post.assert_not_called()
         self.assertIn("/issues/comments/42", patch.call_args[0][0])
         self.assertIn(mod.COMMENT_MARKER, patch.call_args[0][1]["body"])
+
+    def test_never_patches_foreign_authors_comment(self):
+        comments = [{"id": 41, "body": "hi " + mod.COMMENT_MARKER,
+                     "user": {"login": "someone-else"}}]
+        with mock.patch.object(mod, "api_get_json",
+                               side_effect=[{"login": "bot"}, comments]), \
+             mock.patch.object(mod, "api_post_json",
+                               return_value={"html_url": "u"}) as post, \
+             mock.patch.object(mod, "api_patch_json") as patch:
+            url, created = mod.post_review_comment("o", "r", 1, "body")
+        self.assertTrue(created)
+        post.assert_called_once()
+        patch.assert_not_called()
+
+    def test_updates_own_comment_not_a_foreign_one(self):
+        comments = [
+            {"id": 41, "body": mod.COMMENT_MARKER + " older",
+             "user": {"login": "someone-else"}},
+            {"id": 42, "body": "x " + mod.COMMENT_MARKER,
+             "user": {"login": "bot"}},
+        ]
+        with mock.patch.object(mod, "api_get_json",
+                               side_effect=[{"login": "bot"}, comments]), \
+             mock.patch.object(mod, "api_post_json") as post, \
+             mock.patch.object(mod, "api_patch_json",
+                               return_value={"html_url": "u2"}) as patch:
+            url, created = mod.post_review_comment("o", "r", 1, "body")
+        self.assertFalse(created)
+        self.assertIn("/issues/comments/42", patch.call_args[0][0])
+        post.assert_not_called()
 
 
 # --- CLI end-to-end (mocked network) ------------------------------------------
@@ -498,9 +558,168 @@ class TestMain(unittest.TestCase):
             post_review_comment=mock.Mock(side_effect=mod.FetchError("403")))
         self.assertEqual(code, 3)
 
+    def test_unmatched_path_is_not_called_binary(self):
+        files = [{"filename": "weird.py", "status": "modified",
+                  "additions": 1, "deletions": 0, "changes": 1, "patch": "x"}]
+        code, out, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=lambda *a: (SYNTHETIC_META, files, "diff --git ??? \nx\n"))
+        self.assertEqual(code, 0)
+        self.assertIn("could be matched", err)
+        self.assertNotIn("binary-only", err)
+
+    def test_real_binary_diff_message(self):
+        files = [{"filename": "logo.png", "status": "modified",
+                  "additions": 0, "deletions": 0, "changes": 0}]
+        binary_diff = ("diff --git a/logo.png b/logo.png\n"
+                       "index 7898192..6178079 100644\n"
+                       "Binary files a/logo.png and b/logo.png differ\n")
+        code, out, err = self.run_main(
+            ["--pr", "https://github.com/o/r/pull/1"],
+            fetch=lambda *a: (SYNTHETIC_META, files, binary_diff))
+        self.assertEqual(code, 0)
+        self.assertIn("binary-only", err)
+
     def test_model_default_is_supported(self):
         self.assertNotIn("claude-sonnet-4-5", open(TOOL_PATH, encoding="utf-8").read())
         self.assertEqual(mod.DEFAULT_API_MODEL, "claude-sonnet-5-5")
+
+
+# --- real git diff output ----------------------------------------------------
+
+class TestRealGitDiff(unittest.TestCase):
+    """Regressions on real `git diff` output: git does NOT quote paths with
+    spaces, it C-quotes non-ASCII paths, and binaries print
+    "Binary files ... differ"."""
+
+    KNOWN = ["foo bar.py", "caf\u00e9.py", "logo.bin"]
+
+    def test_embedded_real_git_diff(self):
+        sections = mod.split_diff_by_file(REAL_GIT_DIFF, known_names=self.KNOWN)
+        self.assertIn("foo bar.py", sections)
+        self.assertIn("caf\u00e9.py", sections)
+        self.assertIn("logo.bin", sections)
+
+        files = [{"filename": name, "status": "modified", "additions": 1,
+                  "deletions": 0, "changes": 1, "patch": "x"}
+                 for name in self.KNOWN]
+        prompt, included, total = mod.build_prompt(
+            SYNTHETIC_META, files, REAL_GIT_DIFF,
+            total_budget=10 ** 6, per_file_budget=10 ** 6)
+        self.assertEqual((included, total), (2, 3))
+        self.assertIn("binary file (no textual patch in the diff)", prompt)
+        self.assertIn("line1 changed", prompt)
+
+    def test_spaces_path_alone_includes_the_file(self):
+        files = [{"filename": "foo bar.py", "status": "modified",
+                  "additions": 1, "deletions": 0, "changes": 1, "patch": "x"}]
+        prompt, included, total = mod.build_prompt(
+            SYNTHETIC_META, files, REAL_GIT_DIFF,
+            total_budget=10 ** 6, per_file_budget=10 ** 6)
+        self.assertEqual((included, total), (1, 1))
+
+    @unittest.skipUnless(shutil.which("git"), "git is not available")
+    def test_live_git_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                subprocess.run(["git"] + list(args), cwd=tmp, check=True,
+                               capture_output=True)
+            git("init", "-q", ".")
+            git("config", "user.name", "tester")
+            git("config", "user.email", "tester@example.com")
+            git("config", "core.autocrlf", "false")
+            for name in self.KNOWN:
+                content = bytes([0, 1, 2]) if name == "logo.bin" \
+                    else b"line one\n"
+                with open(os.path.join(tmp, name), "wb") as handle:
+                    handle.write(content)
+            git("add", "-A")
+            git("commit", "-qm", "init")
+            for name in self.KNOWN:
+                content = bytes([0, 1, 2, 3]) if name == "logo.bin" \
+                    else b"line two\n"
+                with open(os.path.join(tmp, name), "wb") as handle:
+                    handle.write(content)
+            proc = subprocess.run(["git", "diff"], cwd=tmp, capture_output=True)
+            diff_text = proc.stdout.decode("utf-8", "replace")
+
+        sections = mod.split_diff_by_file(diff_text, known_names=self.KNOWN)
+        for name in ("foo bar.py", "caf\u00e9.py"):
+            self.assertIn(name, sections)
+            self.assertIn("@@", sections[name])
+
+
+# --- HTTP robustness ----------------------------------------------------------
+
+class TestHttpRobustness(unittest.TestCase):
+    def test_incomplete_read_becomes_fetch_error(self):
+        import http.client
+        with mock.patch.object(mod, "github_token", return_value=None), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=http.client.IncompleteRead(b"x")):
+            with self.assertRaises(mod.FetchError):
+                mod.api_get_json("https://api.github.com/x")
+
+    def test_incomplete_read_becomes_backend_error(self):
+        import http.client
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               side_effect=http.client.IncompleteRead(b"x")):
+            with self.assertRaises(mod.BackendError):
+                mod.run_anthropic_api("prompt", None, 10)
+
+    def test_max_tokens_with_complete_json_is_incomplete(self):
+        payload = {"stop_reason": "max_tokens",
+                   "content": [{"type": "text", "text": json.dumps(VALID_REVIEW)}]}
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               return_value=FakeResponse(
+                                   json.dumps(payload).encode("utf-8"))):
+            with self.assertRaises(mod.ValidationError):
+                mod.run_anthropic_api("prompt", None, 10)
+
+    def test_max_tokens_retries_then_fails(self):
+        payload = {"stop_reason": "max_tokens",
+                   "content": [{"type": "text", "text": json.dumps(VALID_REVIEW)}]}
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
+             mock.patch.object(mod.urllib.request, "urlopen",
+                               return_value=FakeResponse(
+                                   json.dumps(payload).encode("utf-8"))), \
+             mock.patch.object(mod.sys, "stderr", io.StringIO()):
+            with self.assertRaises(mod.ValidationError):
+                mod.generate_review("prompt", "api", None, 10)
+
+
+# --- workflow file -------------------------------------------------------------
+
+class TestWorkflowFile(unittest.TestCase):
+    def setUp(self):
+        self.text = open(WORKFLOW_PATH, encoding="utf-8").read()
+
+    def test_fork_check_uses_lowercase_boolean(self):
+        self.assertIn('if [ "${IS_FORK:-}" = "true" ]; then', self.text)
+        self.assertNotIn('"True"', self.text)
+
+    def test_missing_secret_skips_generation_and_exit_0(self):
+        self.assertIn("skipping the review", self.text)
+        skip_at = self.text.index("skipping the review")
+        call_at = self.text.index("python claude-review/claude-review")
+        self.assertLess(skip_at, call_at)
+
+    def test_checkout_does_not_persist_credentials(self):
+        self.assertIn("persist-credentials: false", self.text)
+
+    def test_continue_on_error_only_on_the_review_step(self):
+        occurrences = [line for line in self.text.split("\n")
+                       if line.strip().startswith("continue-on-error")]
+        self.assertEqual(len(occurrences), 1)
+        self.assertTrue(occurrences[0].startswith(" " * 8))
+
+    def test_explicit_permissions(self):
+        self.assertIn("permissions:", self.text)
+        self.assertIn("pull-requests: write", self.text)
+        self.assertIn("contents: read", self.text)
 
 
 if __name__ == "__main__":

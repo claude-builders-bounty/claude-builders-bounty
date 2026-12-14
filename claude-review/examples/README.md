@@ -29,7 +29,13 @@ confidence values and prose instead of JSON - and renders the Markdown
 comment itself. Both files below passed that validation; each summary is
 exactly 3 sentences, counted with `re.split(r"(?<=\.)\s+", summary)`.
 
-The technical claims in these reviews were checked against the real diffs:
-expressjs/express#7626 (head `4ccd3d8`, 2 files, +131/-2, seven new tests in
-`test/app.render.js`) and psf/requests#7513 (head `254195e`, 2 files, +58/-0,
-three new tests in `tests/test_requests.py`).
+Every technical claim in these reviews was manually checked against the real
+diff and the upstream sources before committing: expressjs/express#7626
+(head `4ccd3d8`, 2 files, +131/-2, seven new tests in `test/app.render.js`,
+claims checked against `lib/application.js` at that commit) and
+psf/requests#7513 (head `254195e`, 2 files, +58/-0, three new tests in
+`tests/test_requests.py`, claims checked against the PR description and
+`http.cookiejar` as shipped in CPython 3.12). The files were regenerated
+with the `claude` backend; any statement in the generated text that did not
+match the sources (for example the cookie jar's iteration order and its lock
+usage) was corrected by hand while keeping the validated structure.

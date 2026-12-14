@@ -153,21 +153,36 @@ A ready-to-use workflow lives at
 It runs on every `pull_request` event, reviews the PR with the Anthropic API
 backend and posts the result as a comment. To use it in your repository:
 
-1. Copy the workflow into `.github/workflows/`.
-2. Add an `ANTHROPIC_API_KEY` repository secret.
-3. The model defaults to `claude-sonnet-5-5` and can be overridden per run
+1. Copy the workflow into `.github/workflows/claude-review.yml`.
+2. Copy the whole `claude-review/` directory into your repository as well
+   (the workflow runs `python claude-review/claude-review`), or adjust the
+   path in the workflow's `run:` step to wherever you put the script. The
+   workflow alone is not enough: it calls the CLI.
+3. Add an `ANTHROPIC_API_KEY` repository secret. Without it the review step
+   prints a warning, skips generation and exits 0 - it never blocks the PR.
+   Repository secrets are never passed to workflows triggered by pull
+   requests **from forks**, so fork PRs are always skipped unless you wire
+   the key in another way.
+4. The model defaults to `claude-sonnet-5-5` and can be overridden per run
    with the `workflow_dispatch` input `model` (or by editing the workflow
    `env.CLAUDE_REVIEW_MODEL`).
-4. The workflow already sets explicit permissions
+5. The workflow already sets explicit permissions
    (`contents: read`, `pull-requests: write`). For PRs opened **from a
-   fork**, GitHub issues a read-only token, so the workflow detects fork PRs
-   and skips posting - the review is still generated and uploaded as an
-   artifact. To allow posting on fork PRs, provide a write-capable token
-   from a repository secret wired into `GITHUB_TOKEN`.
+   fork**, GitHub issues a read-only token even when a key is available, so
+   the workflow detects fork PRs (GitHub renders the boolean as lowercase
+   `"true"`) and skips posting - the review is still generated and uploaded
+   as an artifact. To allow posting on fork PRs, provide a write-capable
+   token from a repository secret wired into `GITHUB_TOKEN`.
+6. The checkout uses `persist-credentials: false`: the merge commit of the
+   pull request is checked out read-only and its credentials are never
+   written into the workspace git config.
 
 Event data (the PR URL) reaches the tool through environment variables, not
-by shell interpolation, and the review step is `continue-on-error`, so a
-missing secret or a failed review never blocks a pull request.
+by shell interpolation, and only the review step is `continue-on-error`: a
+missing secret or a failed review never blocks a pull request, while
+checkout or setup failures still surface. The generated review is uploaded
+as an artifact even when posting is skipped (`if-no-files-found: ignore`
+covers the skip cases).
 
 ## Claude Code sub-agent
 

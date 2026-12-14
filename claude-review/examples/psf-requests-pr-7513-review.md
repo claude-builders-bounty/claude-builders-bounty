@@ -1,17 +1,18 @@
 ## Summary of changes
-This pull request adds a popitem() override to RequestsCookieJar in src/requests/cookies.py, because the inherited MutableMapping version always raised KeyError: __iter__ yields Cookie objects, not names. The new method takes the first cookie from the iterator and removes only that cookie with CookieJar.clear(domain, path, name), then returns its (name, value) pair, so other cookies with the same name on other domains or paths are kept. Three regression tests in tests/test_requests.py cover normal popping, cookies that share a name across domains, and the KeyError raised on an empty jar.
+This PR overrides RequestsCookieJar.popitem() in src/requests/cookies.py, because the popitem() inherited from MutableMapping always raised KeyError: the jar's __iter__ yields Cookie objects rather than names. The new method takes the first Cookie from iteration, removes only that cookie with CookieJar.clear(domain, path, name), and returns a (name, value) tuple, raising KeyError only when the jar is empty. Three regression tests in tests/test_requests.py cover the basic pop sequence, two same-named cookies on different domains, and the empty jar.
 
 ## Identified risks
-- In src/requests/cookies.py, popitem() reads the first cookie with next(iter(self)) and then calls self.clear(...), and each call takes _cookies_lock separately, so the pair is not atomic: if another thread removes the same cookie in between, clear() raises a KeyError that wrongly suggests the jar is empty.
-- CookieJar iteration walks domains and paths in sorted key order, so RequestsCookieJar.popitem() removes cookies in that sorted order, not in LIFO order like dict.popitem(); code that assumes dict-like LIFO behavior could be surprised.
-- CookieJar.clear() leaves empty domain and path dictionaries inside _cookies after the last cookie under them is removed; this does no harm to correctness, but repeated popitem() calls can leave a sparse internal structure behind.
-- Behavior compatibility: code that previously caught the KeyError from popitem() on non-empty jars, perhaps as a workaround, will now see cookies actually removed, though this is unlikely to matter in practice.
+- The PR description says the fix uses iteritems(), but src/requests/cookies.py actually calls next(iter(self)) and self.clear(...), so reviewers and maintainers may misunderstand how it works.
+- In src/requests/cookies.py, reading the next cookie and calling self.clear(cookie.domain, cookie.path, cookie.name) are two separate steps with no synchronization between them: on CPython 3.12 neither CookieJar.__iter__ (deepvalues over the _cookies dict) nor CookieJar.clear() acquires _cookies_lock, so if another thread removes that cookie in between, clear() raises a raw KeyError for the domain, path or name instead of a clear popitem error.
+- Unlike dict.popitem(), the order is not LIFO: CookieJar.__iter__ is deepvalues over the _cookies mapping, so cookies come out in dict insertion order (on CPython 3.12.10 a cookie set on z.example is popped before one set on a.example), and callers who expect dict-like last-in-first-out behaviour will get a different cookie.
+- Other inherited MutableMapping helpers that depend on __iter__ returning keys, such as Mapping.__eq__ and Mapping.values on the base class, may still behave unexpectedly; this PR fixes only popitem, so the inconsistency in the class remains.
 
 ## Improvement suggestions
-- Run the select-and-remove step in popitem() under self._cookies_lock, or catch a KeyError from self.clear(...) and retry, so concurrent use cannot produce a misleading error.
-- Remove test_cookie_popitem_on_empty_jar_raises_keyerror from tests/test_requests.py, since test_cookie_popitem already asserts pytest.raises(KeyError) on the emptied jar, or drop that final assertion from test_cookie_popitem instead.
-- Add a test where two cookies share a name and domain but have different paths, to show that popitem() removes only the selected path entry.
-- State in the popitem() docstring that the removal order follows the jar's iteration order (sorted by domain and path) and is not LIFO, so callers do not rely on dict semantics.
-- Add a HISTORY.md entry for the bug fix, and update the PR description, which mentions only one regression test while the diff adds three.
+- Update the PR description to match the implementation (clear by domain, path and name rather than iteritems()), and keep the comment in src/requests/cookies.py that explains why del self[name] is avoided.
+- Remove the duplicate empty-jar assertion at the end of test_cookie_popitem, since test_cookie_popitem_on_empty_jar_raises_keyerror already covers that case.
+- In test_cookie_popitem_removes_only_the_selected_cookie, also assert the remaining cookie's domain differs from the popped one, so the test proves the exact cookie was removed rather than only checking values.
+- Add a test that sets a cookie with a non-default path and a domain, pops it, and checks the jar is empty, to show that clear() receives the correct path and domain.
+- Consider wrapping the select-and-clear sequence in a try/except KeyError that retries or re-raises with a clear popitem message, so concurrent use does not leak confusing internal KeyErrors.
+- Document in the popitem docstring that removal order follows the jar's iteration order, which is dict insertion order (deepvalues over _cookies) and not LIFO, so callers do not rely on dict.popitem() ordering.
 
 **Confidence score:** High
