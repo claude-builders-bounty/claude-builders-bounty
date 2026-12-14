@@ -3,6 +3,14 @@
   on the real repository https://github.com/psf/requests (cloned 2026-12-14).
   Command:
     bash changelog.sh --from v2.33.0 --to v2.34.0 --version 2.34.0 --stdout
+
+  Notes:
+  - The date in the header is the GENERATION date (2026-12-14), not the
+    original release date of requests 2.34.0 (2026-05-11). The script does
+    not read tag dates; pass your own date if you need the release date.
+  - The explicit range v2.33.0..v2.34.0 includes intermediate release
+    commits (v2.33.1, v2.34.0.dev1, v2.34.0); they appear under "Changed"
+    as plain commits.
 -->
 # Changelog
 
@@ -20,16 +28,19 @@
 - Fix unintended test extra (#7306) (`4443b1a8`)
 - Fix cosmetic header validity parsing regex (#7308) (`bc7dd0fc`)
 - Fix malformed value parsing for Content-Type (#7309) (`f0198e6d`)
+- Prevent Response self-reference in redirect history (#7328) (`ef439eb7`)
 - Fix typos discovered by codespell (#7371) (`5f3ff9b9`)
 - Fix remaining typos (#7395) (`27e09819`)
+- Preserve leading slashes in request path_url (#7315) (`fd628095`)
+- sessions: fix hooks type (#7425) (`b684dcb9`)
+- Port bpo-39057 to Requests (#7427) (`a4f9a599`)
 
 ### Changed
 
-- DRY out extras definition (#7277) (`7407309c`)
+- Packaging: DRY out extras definition (#7277) (`7407309c`)
 - Cleanup extracted file after extract_zipped_path test (#7305) (`389eea58`)
 - v2.33.1 (`111d2b77`)
 - Bump github/codeql-action from 4.34.1 to 4.35.1 (`6360477c`)
-- Prevent Response self-reference in redirect history (#7328) (`ef439eb7`)
 - Cleanup docs and add i18n wrappers (#7354) (`185f587a`)
 - Update pre-commit versions (#7348) (`4b0b1a3e`)
 - Don't hide navigation on mobile webpage (#7360) (`fe2063be`)
@@ -48,11 +59,8 @@
 - update stale Sphinx link in contributing guide (`f64a0d78`)
 - Cleanup remaining http:// reference URIs (`d60f4773`)
 - Fix missing hook output in docs example (#7421) (`e8d2c015`)
-- Preserve leading slashes in request path_url (#7315) (`fd628095`)
 - Clear proxy env vars before every test run (#7423) (`25340eba`)
 - Formalize 3.15 support (#7422) (`dc9dbdfb`)
-- fix hooks type (#7425) (`b684dcb9`)
 - Parameterize SupportsItems to handle Mapping key invariance (#7426) (`3816cfa1`)
-- Port bpo-39057 to Requests (#7427) (`a4f9a599`)
 - Align Session.get parameters with requests.get (#7429) (`86b378d3`)
 - v2.34.0 (`0b401c76`)
