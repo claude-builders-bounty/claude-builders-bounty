@@ -1,0 +1,56 @@
+# Claude Code PR review - posts a structured Markdown review comment on every pull request.
+#
+# Required secret:
+#   ANTHROPIC_API_KEY  - Anthropic API key used by the claude-review tool (backend: api)
+#
+# Notes:
+#   * The workflow uses the default GITHUB_TOKEN (pull-requests: write) to post
+#     the review comment. For pull requests opened from a fork, GitHub issues a
+#     read-only token, so posting needs a token with write access (e.g. a
+#     repository secret like PR_TOKEN wired into GITHUB_TOKEN).
+#   * A failed review never blocks the PR: the step keeps running and the
+#     tool exits non-zero only for its own errors, with `continue-on-error`
+#     keeping the check green-by-default for forks without secrets.
+
+name: Claude PR review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Review the pull request and post the comment
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python claude-review/claude-review \
+            --pr "${{ github.event.pull_request.html_url }}" \
+            --backend api \
+            --output review.md \
+            --post \
+            --header "> 🤖 Automated AI review by claude-review - please verify before acting on it."
+
+      - name: Upload the review as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-review
+          path: review.md
+          if-no-files-found: ignore
