@@ -34,6 +34,12 @@ You're in the right place.
 
 ---
 
+## Skills
+
+| Skill | Description |
+|-------|-------------|
+| [generate-changelog](skills/generate-changelog/) | `/generate-changelog` — generates a structured `CHANGELOG.md` (Added / Fixed / Changed / Removed, breaking changes) from git history since the last tag. Works as a bash script too: [`changelog.sh`](skills/generate-changelog/changelog.sh) |
+
 ## Rules
 
 - Tasks must be related to Claude Code or AI tooling
