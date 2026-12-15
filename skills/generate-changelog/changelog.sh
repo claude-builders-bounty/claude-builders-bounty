@@ -360,14 +360,24 @@ merge_changelog() {
       if (substr(marker, 1, 1) == "`" && index(substr(text, RLENGTH + 1), "`")) return ""
       return marker
     }
-    function protect_tail(reason) {
+    function protect_tail(reason, number) {
       # Only skip parsing if the entire remaining text will be copied.
       # A later apparent match would make that decision unsafe.
-      if (!first || (start && !stop)) refuse(reason, FNR)
+      if (!number) number = FNR
+      if (!first || (start && !stop)) refuse(reason, number)
       opaque = reason
-      opened = FNR
+      opened = number
     }
-    BEGIN { version = ENVIRON["VERSION"] }
+    BEGIN {
+      version = ENVIRON["VERSION"]
+      # CommonMark 0.31.2, HTML blocks of type 6 (including closing tags).
+      block_tag = "^[ \t]*</?(address|article|aside|base|basefont|blockquote|body|" \
+        "caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|" \
+        "figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|" \
+        "iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|" \
+        "p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|" \
+        "track|ul)([ \t>]|/>|$)"
+    }
     FILENAME == "-" { draft[++size] = $0; next }
     {
       if (sub(/\r$/, "") && FNR == 1) cr = "\r"
@@ -376,6 +386,10 @@ merge_changelog() {
       line = $0
       sub(/^ ? ? ?/, "", line)
       sub(/^##[ \t]+/, "## ", line)
+      # A type 6 block ends at a blank line, even if the tag closed earlier.
+      # Only a continuation can hide a heading or fence on another line.
+      if (pending_html && /[^ \t]/) protect_tail("HTML block", pending_html)
+      pending_html = 0
       if (opaque) {
         if (target(line)) refuse(opaque " at line " opened " before possible version heading", FNR)
         next
@@ -415,6 +429,7 @@ merge_changelog() {
         protect_tail("HTML block")
         next
       }
+      if (html ~ block_tag) pending_html = FNR
       # A multiline comment could contain a template with apparent headings.
       comment = line
       gsub(/\\./, "_", comment)

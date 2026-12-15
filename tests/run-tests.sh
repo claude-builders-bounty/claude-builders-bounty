@@ -548,10 +548,24 @@ for tag in pre iframe div details textarea PRE script style code section; do
   printf '# Changelog\n\n## 1.0\n\n<%s>\n## Unreleased\n</%s>\n\nREAL NOTES\n\n## 0.9\nOld\n' "$tag" "$tag" > "$file"
   check_refusal "ignore apparent target inside <$tag>" 'HTML block at line 5'
 done
-for tag in pre code section; do
-  block="$(printf '<%s>\n~~~\n</%s>' "$tag" "$tag")"
+# Structural tags can start a block even with more text or a partial tag.
+for opening in '<section>Example' '<main>Examples' '<section><strong>Examples</strong>' \
+               '<section>Welcome</section>' $'<nav\n  id="menu">'; do
+  tag="${opening#<}"
+  printf '# Changelog\n\n## 1.0\n\n%s\n## Unreleased\n</%s>\n\nREAL NOTES\n\n## 0.9\nOld\n' "$opening" "${tag%%[!a-z]*}" > "$file"
+  check_refusal "ignore apparent target after ${opening%%$'\n'*}" 'HTML block at line 5'
+done
+for opening in '<pre>' '<code>' '<section>' '<section>Example'; do
+  tag="${opening#<}"
+  block="$(printf '%s\n~~~\n</%s>' "$opening" "${tag%%>*}")"
   printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\n\n## 1.0\nREAL NOTES\n\n%s\n\n## 0.9\nOld\n' "$block" "$block" > "$file"
-  check_refusal "never pair fence markers across <$tag> blocks" 'HTML block at line 6'
+  check_refusal "never pair fence markers across $opening blocks" 'HTML block at line 6'
+done
+
+for intro in '<section>Welcome</section>' '<a href="x">docs</a>' 'See <code>example</code>.' \
+             '<https://example.org>' '<user@example.org>' '<section-link>docs</section-link>'; do
+  printf '# Changelog\n\n%s\n\n## 1.0\nOld\n' "$intro" > "$file"
+  check_history "allow preamble with $intro" '## 1\.0$'
 done
 
 printf '# Changelog\n\n## Unreleased\nDraft\n\n## 1.0\n\n<release-notes title="A > B">\n~~~\n</release-notes>\n\nREAL NOTES\n' > "$file"
@@ -569,18 +583,19 @@ check "dedented heading and code survive rerun" "$([ "$RC" -eq 0 ] && cmp -s "$f
 if [ -n "$REAL_CHANGELOGS" ]; then
   cp "$REAL_CHANGELOGS/parcel.md" "$file" || exit 1
   check_history "Parcel 2.9.0 keeps 2.8.3 and older releases" '# \[2\.8\.3\]' --version 2.9.0
-  for tag in code section; do
+  for opening in '<code>' '<section>' '<section>Example'; do
     # Put apparent fences on either side of the real H1 release.
-    awk -v tag="$tag" '
+    tag="${opening#<}"
+    awk -v opening="$opening" -v tag="${tag%%>*}" '
       /^# \[2\.8\.3\]|^## \[2\.8\.2\]/ {
-        print "<" tag ">\n~~~\n</" tag ">\n"
+        print opening "\n~~~\n</" tag ">\n"
         blocks++
       }
       /pull\/8719/ { found = 1 }
       { print }
       END { if (blocks != 2 || !found) exit 1 }
     ' "$REAL_CHANGELOGS/parcel.md" > "$file" || exit 1
-    check_refusal "Parcel: preserve 2.8.3 and PR 8719 between <$tag> blocks" 'HTML block' --version 2.9.0
+    check_refusal "Parcel: preserve 2.8.3 and PR 8719 between $opening blocks" 'HTML block' --version 2.9.0
   done
   cp "$REAL_CHANGELOGS/sentry.md" "$file" || exit 1
   check_history "Sentry: refresh Unreleased above examples" '## 11\.27\.0$'

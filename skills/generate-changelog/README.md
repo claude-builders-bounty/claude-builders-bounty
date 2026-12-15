@@ -68,6 +68,12 @@ can hide release boundaries. For `pre`, `iframe`, `div`, `details`, `textarea`,
 triggers this check. A one-line `<div align="center">My project</div>` in
 the introduction can therefore stop a merge.
 
+Other [CommonMark type 6 tags](https://spec.commonmark.org/0.31.2/#html-blocks)
+such as `section` or `main` can also start a block with text on the same line
+or attributes on the next. If a nonblank line follows, the script treats
+the remaining history as opaque, even if the tag already closed. A line
+like `<section>Welcome</section>` followed by a blank line is safe.
+
 The script can insert or refresh a version above these blocks when it can
 copy the remaining history intact. It stops if it encounters one before
 the insertion point, inside the section being replaced, or before another

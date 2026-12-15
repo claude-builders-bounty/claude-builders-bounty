@@ -73,7 +73,8 @@ copy list fences and HTML blocks in untouched history after the update.
 It refuses to parse through them to find a target or end a replacement.
 This includes standalone HTML opening tags and lines starting with
 `pre`, `iframe`, `div`, `details`, `textarea`, `script` or `style` tags.
-It does not fully parse nested Markdown or HTML.
+It also checks structural tags such as `<section>Example` when the next
+line is nonblank. It does not fully parse nested Markdown or HTML.
 
 **Ambiguous merges exit with status 1 and leave the file intact.** Other
 causes include headings that may belong to a list, multiline HTML comments,
