@@ -1,0 +1,102 @@
+# Claude PR review - posts a structured Markdown review comment on pull requests.
+#
+# Required secret:
+#   ANTHROPIC_API_KEY  - Anthropic API key used by the claude-review tool
+#                        (--backend api). If the secret is not set the review
+#                        step skips with a clear warning and exits 0: the PR
+#                        is never blocked. Repository secrets are NOT passed
+#                        to workflows triggered by forks, so on fork PRs the
+#                        review is skipped unless you add the key another way.
+#
+# Notes:
+#   * The model is configurable: the default below is claude-sonnet-5-5
+#     (claude-sonnet-4-5 was retired by Anthropic on 2026-11-30); the
+#     workflow_dispatch input "model" overrides it for manual runs.
+#   * The workflow uses the default GITHUB_TOKEN with pull-requests: write.
+#     The review step declares the matching login, github-actions[bot].
+#     On pull_request events from forks, this workflow always omits --post,
+#     even with a write-capable token. If an API key is available it still
+#     generates an artifact. To comment, run the CLI manually with write access.
+#   * For pull_request events, the base commit must contain claude-review/.
+#     Checkout uses github.event.pull_request.base.sha and the CLI fetches
+#     the PR diff as data through the API.
+#   * Manual dispatch requires the workflow on the default branch. Select
+#     only a trusted ref containing claude-review/ because its code runs
+#     with secrets. Before initial installation, test the CLI locally.
+#   * Event data (PR URL) is passed through environment variables, never
+#     interpolated into the shell script. The claude-review tool separates
+#     model instructions from untrusted pull request data inside the prompt.
+#   * Only the review step is continue-on-error, so a failed review never
+#     blocks the PR, while checkout/setup problems still fail visibly.
+
+name: Claude PR review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_url:
+        description: "Pull request URL to review (needed for manual runs)"
+        type: string
+        default: ""
+      model:
+        description: "Anthropic model used for the review"
+        type: string
+        default: "claude-sonnet-5-5"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CLAUDE_REVIEW_MODEL: ${{ inputs.model || 'claude-sonnet-5-5' }}
+  PR_URL: ${{ inputs.pr_url || github.event.pull_request.html_url }}
+  IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Review the pull request
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLAUDE_REVIEW_BOT_LOGIN: "github-actions[bot]"
+        run: |
+          set -eu
+          if [ -z "${PR_URL:-}" ]; then
+            echo "::error::No pull request URL: run from a pull_request event or set the pr_url input."
+            exit 2
+          fi
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::warning::ANTHROPIC_API_KEY is not set (forks never receive repository secrets); skipping the review. Add the secret to enable it."
+            exit 0
+          fi
+          args=(--pr "$PR_URL" --backend api --model "$CLAUDE_REVIEW_MODEL" --output review.md)
+          if [ "${IS_FORK:-}" = "true" ]; then
+            echo "Pull request is from a fork: GITHUB_TOKEN is read-only, generating the review without posting."
+          else
+            args+=(--post --header "> Automated AI review by claude-review - please verify before acting on it.")
+          fi
+          python claude-review/claude-review "${args[@]}"
+
+      - name: Upload the review as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-review
+          path: review.md
+          if-no-files-found: ignore
