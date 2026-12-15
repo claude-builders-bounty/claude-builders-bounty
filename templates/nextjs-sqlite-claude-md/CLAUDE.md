@@ -14,6 +14,22 @@ until you can verify a session on the server.
 | Zod 4 | TypeScript cannot validate network data or environment variables at runtime. |
 | Tailwind 4, Vitest 5 | Reuse the scaffold's styles and run the actual migration SQL in tests. |
 
+## Defaults for new features
+
+- Start with the smallest end-to-end feature. State reversible assumptions
+  in the plan so reviewers can change them. Keep third-party services and
+  optional business rules out of scope until the product requires them.
+- Use a server-only `getSession(): Promise<{ userId: string } | null>` in
+  `lib/auth/session.ts`. Until a provider is configured, return null, deny
+  private requests and inject test sessions only in tests. Feature work
+  can proceed without choosing a vendor or exposing demo accounts.
+- For billing, start with internal drafts in USD cents. Use a unique
+  per-user sequence for display numbers and UUIDs for references. Defer
+  tax, discounts, issuing documents and collecting payment to separate
+  requirements because they depend on the merchant and jurisdiction.
+- Preserve financial history. Restrict deletion of referenced users and
+  archive records instead of cascading through the billing tables.
+
 ## Commands
 
 Run from the app root. Bootstrap installs dependencies, migrates, seeds and
