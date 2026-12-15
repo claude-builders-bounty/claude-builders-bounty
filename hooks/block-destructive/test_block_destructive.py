@@ -1109,6 +1109,172 @@ class TestClientAndShellRegressions(unittest.TestCase):
                         self.assertEqual(proc.stderr, "")
                         self.assertFalse(log.exists())
 
+    def test_redirected_shell_commands_and_positional_data(self):
+        for redir in ("2>log", ">trace", ">>trace", "2>>log"):
+            for script in ("rm -rf cache", "git push --force origin staging",
+                           'psql -c "DELETE FROM logs"', 'mysql -e "TRUNCATE TABLE logs"',
+                           'psql -c "DROP TABLE logs"'):
+                self.check_commands([f"sh {redir} -c '{script}'"], 2)
+                self.check_commands([f"sh {redir} -c 'echo ok' _ '{script}'"], 0)
+        for script in ('psql -c "DELETE FROM x"', 'psql -c "DROP TABLE x"',
+                       'git push --force', 'rm -rf x', 'mysql -e "TRUNCATE TABLE x"'):
+            self.check_commands([f"bash 2>log -e -c '{script}'"], 2)
+            self.check_commands([f"bash 2>log -e -c 'echo test' _ '{script}'"], 0)
+        for prefix in ("bash 2>/dev/null -c", "bash >out -c", "bash -c 2>/dev/null",
+                       "bash -c -o pipefail 2>/dev/null", "bash -c -oe pipefail",
+                       "bash -oc pipefail", "sh -oc errexit", "bash -Oec extglob",
+                       "bash -ooc pipefail errexit", "bash 2>&1 -c", "sh -c >|out"):
+            self.check_commands([prefix + " 'git push --force origin dev'"], 2)
+            self.check_commands([prefix + " 'echo ok' _ 'git push --force origin dev'"], 0)
+
+    def test_redirection_targets_are_not_arguments(self):
+        self.check_commands([
+            "2>/dev/null rm -rf work", ">out git push --force",
+            "git 2>err push --force", '>out psql -c "DROP TABLE x"',
+            "git 2>&1 push --force", "git &>log push --force",
+            "git &>>log push --force", "git push --force >out 2>&1",
+            "echo hi >$(git push --force)", 'true 2>"$(rm -rf cache)"',
+            "true 3>>`git push --force`", "echo >out >$(rm -rf cache) >log",
+            "git push -o 2>log ci --force", "rm -r >out -f work",
+        ], 2)
+        self.check_commands([
+            "rm file >-rf", "git push origin main >--force",
+            "psql -c 'SELECT 1' >'DROP TABLE x'", "echo >'$(rm -rf cache)'",
+            "git push -o 2>log --force", "echo git 2>&1 push --force",
+            "echo ok 2>&1 rm -rf cache", "echo >out git push --force",
+            "bash 2>log script.sh -c 'rm -rf cache'",
+        ], 0)
+
+    def test_escaped_descriptor_digits(self):
+        for query in ("DROP TABLE audit", "TRUNCATE TABLE audit", "DELETE FROM audit"):
+            for client in ("psql -X", "mysql -N"):
+                body = f"<<'Q'\n{query};\nQ"
+                self.check_commands([client + r" \3" + body, client + " '3'" + body], 2)
+                self.check_commands([client + " 3" + body,
+                                     client + r" \3" + "<<'Q'\nSELECT 1;\nQ"], 0)
+
+    def test_bash_syntax_checks_and_outer_expansions(self):
+        for script in ("git push --force origin staging", "rm -rf cache"):
+            for flags in ("-n", "-o noexec", "--noediting -n"):
+                self.check_commands([f"bash {flags} <<'SQL'\n{script}\nSQL"], 0)
+        self.check_commands([
+            "bash -n <<'EOF'\ngit push --force\nEOF",
+            "bash -n <<'SQL'\nrm -rf artifact\nSQL",
+            "bash -s -n <<'SQL'\nrm -rf artifact\nSQL",
+            "bash -n -c 'rm -rf demo'", "bash -enc 'git push --force'",
+            "bash -c -o noexec 'rm -rf demo'", "bash -n <<'EOF'\n$(rm -rf demo)\nEOF",
+        ], 0)
+        self.check_commands([
+            "bash -x <<'SQL'\nrm -rf artifact\nSQL",
+            "bash -s -x <<'SQL'\nrm -rf artifact\nSQL",
+            "bash -n +n -c 'rm -rf demo'", "bash -o noexec +o noexec -c 'rm -rf demo'",
+            "bash -n <<EOF\n$(git push --force)\nEOF",
+            'bash -n -c "$(rm -rf demo)"', "bash -in -c 'rm -rf demo'",
+        ], 2)
+
+    def test_psql_meta_argument_quotes_and_escapes(self):
+        for meta in (r"\echo 'phase\nstart'", r"\set msg 'part\tone'", r"\echo 'C:\\tmp'",
+                     r"\echo 'it''s ok'", r"\echo 'a\\b'", r"\echo 'a\g'",
+                     r"\echo 'it\'s ok' \echo 'DROP TABLE x'", r"\dt", r"\conninfo", r"\x on"):
+            prefix = "psql <<'SQL'\n" + meta + "\n"
+            self.check_commands([prefix + query + ";\nSQL" for query in (
+                "DROP TABLE logs", "DELETE FROM logs", "TRUNCATE TABLE logs")], 2)
+            self.check_commands([prefix + query + ";\nSQL" for query in (
+                "SELECT 1", "DELETE FROM logs WHERE id=2")], 0)
+        for meta in (r"\echo 'before\nafter'", r"\echo 'phase\t1'"):
+            prefix = 'psql -X <<<"' + meta + "\n"
+            self.check_commands([prefix + 'DROP TABLE abc;"'], 2)
+            self.check_commands([prefix + 'SELECT 1;"'], 0)
+        self.check_commands([
+            "psql <<'Q'\n\\echo 'a\\g' \\\\ DROP TABLE x;\nQ",
+            "psql <<'Q'\nDELETE FROM x \\echo 'a\\g' \\g\nSELECT 1 WHERE true;\nQ",
+        ], 2)
+        self.check_commands([
+            "psql <<'Q'\nDELETE FROM x\n\\echo 'a\\g'\nWHERE id=1;\nQ",
+            "psql <<'Q'\n\\echo 'a\\nDROP TABLE x' \\echo 'DELETE FROM y'\nSELECT 1;\nQ",
+        ], 0)
+
+    def test_tsql_delete_scope_and_nested_comments(self):
+        for client, tool in (("sqlcmd -Q", "Bash"), ("osql -Q", "Bash"),
+                             ("Invoke-Sqlcmd -Query", "PowerShell")):
+            self.check_commands([f'{client} "{query}"' for query in (
+                "DELETE FROM dbo.items\nSELECT 1 WHERE 1=1",
+                "DELETE FROM dbo.items\nUPDATE dbo.foo SET x=1 WHERE id=2",
+                "DELETE FROM dbo.items WHERE a=0\nDELETE FROM dbo.logs",
+                "DELETE FROM dbo.items /* outer /*test*/ WHERE id=2 */",
+                "SELECT /* outer /*test*/ text */ 1 TRUNCATE TABLE x",
+            )], 2, tool)
+            self.check_commands([f'{client} "{query}"' for query in (
+                "SELECT /* outer /*test*/ TRUNCATE TABLE x */ 1",
+                "SELECT /* outer /*test*/ DELETE FROM x */ 1",
+                "DELETE FROM dbo.items WHERE id=1\nSELECT 'DROP TABLE x'",
+                "DELETE FROM dbo.items WHERE id IN (SELECT id FROM y)",
+                "DELETE FROM i FROM items i JOIN (SELECT id FROM y) t ON t.id=i.id WHERE t.id=1",
+                "DELETE FROM [update] WHERE [select]=1",
+            )], 0, tool)
+
+    def test_literal_pipeline_redirects_wrappers_and_list_mode(self):
+        for client in ("psql -l", "psql --list", "psql -X -l", "psql -Xl"):
+            self.check_commands(["echo 'DROP TABLE x;' | " + client,
+                                 client + " <<'Q'\nDROP TABLE x;\nQ"], 0)
+        for client in ("psql -X", "psql -d label", "psql -Xdl", "env -C . psql",
+                       "env PGUSER=app psql", "sudo -u postgres psql", "2>log psql"):
+            self.check_commands(["echo 'DROP TABLE x;' | " + client], 2)
+            self.check_commands(["echo 'SELECT 1;' | " + client], 0)
+        for prod in ("echo 'DELETE FROM t' 2>/dev/null", "echo 'DELETE FROM t' 2>>err",
+                     "echo -n 'DELETE FROM t;'", "echo '-- initialization\nDELETE FROM t;'",
+                     "printf '%s\\n' 'DELETE FROM t' 2>log", "printf 'DELETE FROM t;' 2>&1",
+                     "/bin/echo 'DELETE FROM t;'"):
+            self.check_commands([prod + " | psql"], 2)
+            self.check_commands([prod + " >out | psql",
+                                 prod.replace("DELETE FROM t", "SELECT 1") + " | psql"], 0)
+        self.check_commands(["sudo -nu root rm -rf work", "/usr/bin/env -C . rm -rf work"], 2)
+        self.check_commands([
+            "echo sudo -nu root rm -rf work", "echo /usr/bin/env -C . rm -rf work",
+            "echo 'DROP TABLE x;' &>log | psql", "echo 'DROP TABLE x;' 1>>log | psql",
+            "echo 'DROP TABLE x;' | sudo -u postgres psql -c 'SELECT 1'",
+            "echo 'DROP TABLE x;' | env -C . psql </dev/null",
+        ], 0)
+
+    def test_list_mode_does_not_consume_option_values(self):
+        self.check_commands([
+            "psql -c 'DROP TABLE x' --list", "psql -lc 'DROP TABLE x'",
+            "psql -c 'DELETE FROM x' -Xl", "psql --list -f - <<<'DROP TABLE x'",
+        ], 0)
+        self.check_commands([
+            "psql --output -l -c 'DROP TABLE x'", "psql -d -l -c 'DROP TABLE x'", "psql -Xc'DELETE FROM logs'",
+            "psql -v key=--list <<<'DROP TABLE x'", "psql -- -l <<<'DROP TABLE x'",
+        ], 2)
+
+    def test_ansi_c_heredoc_delimiters(self):
+        for delimiter, end in ((r"$'E\x4eD'", "END"), (r"$'E\116D'", "END"),
+                               (r"$'E\\x4eD'", r"E\x4eD")):
+            prefix = f"cat <<{delimiter}>out\nDROP TABLE demo\n{end}\n"
+            self.check_commands([prefix + "git push --force"], 2)
+            self.check_commands([prefix + "echo 'git push --force'"], 0)
+
+    def test_powershell_interpolation_and_assignment_context(self):
+        for prefix in ("[string]$x = ", "$x += ", "$x,$y = "):
+            self.check_commands([prefix + "git push --force"], 2, "PowerShell")
+            self.check_commands([prefix + "'git push --force'",
+                                 prefix + "{ git push --force }"], 0, "PowerShell")
+        for flags in ("-PipelineVariable row", "-OutBuffer 1", "-ProgressAction SilentlyContinue"):
+            tail = " -EA Stop " + flags + " { git push --force origin }"
+            self.check_commands(["1 | ForEach-Object" + tail], 2, "PowerShell")
+            self.check_commands(["Write-Output" + tail], 0, "PowerShell")
+        self.check_commands([
+            'Write-Output @"\n$(git push --force origin main)\n"@',
+            "Write-Output @'\ntext\n'@\ngit push --force",
+            "Write-Output @'\ntext\n'@; git push --force",
+            "git push \"$('--force')\"", "git push @('origin',1,'--force')",
+        ], 2, "PowerShell")
+        self.check_commands([
+            'Write-Output @"\n`$(git push --force origin main)\n"@',
+            "Write-Output @'\n$(git push --force origin main)\n'@",
+            "git push \"$('--force-with-lease')\"", "git push -o \"$('--force')\"",
+            "git push @('origin',1,'--force-with-lease')",
+        ], 0, "PowerShell")
+
     def test_shell_script_after_interpreter_options(self):
         self.check_commands([
             "sh -c -- 'rm -rf demo'",

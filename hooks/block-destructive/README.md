@@ -122,7 +122,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 213 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 223 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -130,7 +130,8 @@ cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
 `eval`, `xargs`, `docker exec`, heredocs), multiline commands (the C1
 regression: a plain newline must never disable the check), SQL comments,
 quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
-query flags, heredoc descriptors and delimiters, SQL escapes, RETURNING aliases,
+query flags, Bash redirection targets, grouped shell options, syntax checks,
+heredoc descriptors and delimiters, psql metacommand escapes, RETURNING aliases,
 TRUNCATE columns, SQL values that start with a dash, `git push -o` option values
 (including attached values with dashes), PowerShell script blocks
 (including assigned `switch` expressions and common cmdlet options), parenthesized
@@ -153,10 +154,15 @@ generated registration** (direct argv and, on Windows, through Git Bash).
 - **Fail closed on protocol errors.** Input that is not valid JSON (or not a
   JSON object) exits 2 and is logged as a `protocol_error` event; the raw
   stdin is never stored.
-- **Simulation flags do not bypass the block.** `git push --dry-run --force`
+- **Git and PowerShell simulation flags.** `git push --dry-run --force`
   and `Remove-Item ... -Force -WhatIf` are still blocked: the choice is
   deliberately conservative — a blocked dry-run costs nothing, and `-WhatIf`
   does not guarantee the absence of side effects inside script blocks.
+- **Bash syntax checks.** For noninteractive `bash -n` or `bash -o noexec`,
+  the hook allows the script supplied by `-c` or stdin. It still checks
+  substitutions run by the calling shell, including those in unquoted
+  heredocs. `+n` or `+o noexec` re-enables execution. Explicit interactive
+  mode (`-i`) and other interpreters are checked conservatively.
 - **Log privacy.** The log stores full commands and can be sensitive, so on
   POSIX it is created with mode `0600` (an existing file keeps its
   permissions). Concurrent hook processes serialise their appends with an
@@ -182,18 +188,29 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   typed straight into the shell (`drop table x`, `delete from t`); SQL hidden
   in files or dynamically generated scripts is out of scope. The hook
   checks the last input redirection on descriptor 0. Unquoted heredoc
-  substitutions are checked even on other descriptors. Descriptor
-  duplication, complex redirects and generated delimiters can be missed.
-- In Bash, simple literal `echo`, `printf` and `cat` heredoc pipelines
-  into `psql`, `mysql` and `mariadb` are checked. For `sqlite3` and `duckdb`
-  this is limited to a bare client or a single database name. Formatting,
-  extra pipeline stages and nonliteral input can hide SQL. The hook
-  recognises `psql -c` / `--command`, `-f` / `--file` and `mysql -e` /
-  `--execute` with attached or separate values. These override implicit
-  stdin. An explicit `psql -f -` still reads it.
-- SQL parsing depends on the client. The hook skips arguments of common
-  psql metacommands such as `\echo` and `\set` and recognises `\g` as
-  a query boundary. It does not interpret psql scripts or variables.
+  substitutions are checked even on other descriptors.
+- Bash output redirects such as `2>log`, `>>trace` and `2>&1` are
+  separated from arguments, including before the executable or `-c`.
+  Substitutions in filenames are still checked. The hook does not follow
+  descriptor copies, reopened pipes or process substitutions. Generated
+  delimiters and some ANSI-C escapes can obscure a heredoc boundary.
+- Bash pipeline checks cover a single literal producer feeding `psql`,
+  `mysql` or `mariadb` directly or through recognised wrappers. For
+  `sqlite3` and `duckdb` the client must be bare or take one database name.
+  Supported producers include `echo` with optional `-n`, a literal `printf`
+  format with simple `\n` escapes, `printf '%s'` or `printf '%s\n'` with one
+  argument, and `cat` reading a literal heredoc. Redirecting stderr alone
+  leaves the pipe connected. Redirecting stdout or replacing the client's
+  stdin overrides the pipe. Other formats, extra stages and generated
+  values can hide SQL.
+- `psql -c` / `--command`, `-f` / `--file` and `mysql -e` / `--execute`
+  override implicit stdin. An explicit `psql -f -` still reads it.
+  `psql -l` / `--list` lists databases and skips query execution.
+- The hook skips arguments of common psql metacommands such as `\echo`,
+  `\set`, `\dt` and `\x`. It handles doubled quotes and backslash escapes
+  inside single-quoted arguments and recognises `\g` as a query boundary.
+  Other metacommands, variable expansion and conditional execution can
+  change which SQL reaches the server.
   Backslash escapes assume MySQL's default mode and PostgreSQL's `E'...'`
   strings. The MySQL family treats `#` as a line comment and checks
   `/*! ... */` as executable SQL even if a server version condition might
@@ -205,6 +222,11 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   `osql` and `Invoke-Sqlcmd` it also recognises `TRUNCATE TABLE name`
   after a statement without a semicolon. A bare `TRUNCATE` without a
   target, columns, aliases and `TRUNCATE(x, d)` are left alone.
+- For `sqlcmd`, `osql` and `Invoke-Sqlcmd` the hook skips nested block
+  comments. A following `SELECT`, `UPDATE`, `INSERT`, `MERGE` or `DELETE FROM`
+  at the same nesting level ends the search for a `DELETE` filter. This
+  covers common T-SQL batches without semicolons. More complex statement
+  boundaries can still be ambiguous.
 - SQL `WHERE` detection ignores comments and quoted literals: a `WHERE`
   inside `-- ...`, `# ...`, `/* ... */` or `'...'` does not count as a real
   clause, and destructive words inside a quoted literal are not treated as
@@ -214,14 +236,16 @@ generated registration** (direct argv and, on Windows, through Git Bash).
 - PowerShell checks cover control flow, literal blocks called with `&`,
   dot sourcing or `.Invoke()`, and common cmdlets such as
   `ForEach-Object -Process` and `Where-Object -FilterScript`. Blocks passed
-  to `Write-Output` or stored in a variable are data. Literal arguments
-  in simple nested lists and mixed arrays are checked. The hook does not
-  track variable values across statements, evaluate arbitrary expressions
-  or resolve custom invokers. For example, `$flag='--force'; git push $flag`
-  can pass because the flag is supplied only through a variable.
-- Wrapper and redirection support is partial. For example, `nice -n 10`
-  before a command or a command immediately following a PowerShell
-  here-string can hide it from the parser.
+  to `Write-Output` or stored in a variable are data. The hook checks
+  substitutions in expandable here-strings and leaves single-quoted
+  here-strings literal. It recognises literal arguments in simple lists
+  and arrays containing variables or numbers. Combining a literal flag
+  with a computed element, such as `git push @('origin',$(Get-Date),'--force')`,
+  can hide the flag. The hook does not evaluate arbitrary expressions,
+  resolve custom invokers or track values across statements. For example,
+  `$flag='--force'; git push $flag` can pass.
+- Wrapper support is partial. For example, `nice -n 10` before a command
+  can hide it from the parser.
 - `git push --force-with-lease` and refspec force (`git push origin +main`)
   are allowed; the issue only asks for `--force` / `-f`.
 - The hook is a guardrail that complements Claude Code's permission system,
