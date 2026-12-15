@@ -557,8 +557,8 @@ class TestPosting(unittest.TestCase):
         pages = full + [[]] + full + [[existing]]
         with mock.patch.object(mod, "authenticated_login", return_value="bot"), \
              mock.patch.object(mod, "api_get_json", side_effect=pages) as get, \
-             mock.patch.object(mod, "api_post_json", return_value={}) as post, \
-             mock.patch.object(mod, "api_patch_json", return_value={}) as patch:
+             mock.patch.object(mod, "api_post_json", return_value={"html_url": "u"}) as post, \
+             mock.patch.object(mod, "api_patch_json", return_value={"html_url": "u"}) as patch:
             self.assertTrue(mod.post_review_comment("o", "r", 1, "first")[1])
             self.assertFalse(mod.post_review_comment("o", "r", 1, "second")[1])
         self.assertEqual([call.args[0].split("&page=")[1] for call in get.call_args_list],
@@ -659,8 +659,8 @@ class TestPosting(unittest.TestCase):
         for comments in ([example, review], [example]):
             with self.subTest(comments=comments), \
                  mock.patch.object(mod, "api_get_json", return_value=comments), \
-                 mock.patch.object(mod, "api_post_json", return_value={}) as post, \
-                 mock.patch.object(mod, "api_patch_json", return_value={}) as patch:
+                 mock.patch.object(mod, "api_post_json", return_value={"html_url": "u"}) as post, \
+                 mock.patch.object(mod, "api_patch_json", return_value={"html_url": "u"}) as patch:
                 _, created = mod.post_review_comment("o", "r", 1, "body")
                 if review in comments:
                     self.assertFalse(created)
@@ -879,6 +879,30 @@ class TestMain(unittest.TestCase):
                                                  r"- \_\_iter\_\_", r"- CookieJar.\_\_iter\_\_"])
                     for name in literals:
                         self.assertIn(f"- Use `{name}`.", lines)
+        self.check_gfm(rendered)
+
+    def test_autolink_destinations(self):
+        rendered = []
+        for url in ("https://example.org/api?delimiter=(",
+                    "https://example.org/People?$filter=Name%20eq%20'Alice_Smith'",
+                    "https://example.org/api?delimiter=,",
+                    "https://example.org/api?delimiter=:",
+                    "https://example.org/api?delimiter=;",
+                    "http://[::1]:8080/a_b", "http://[::1]",
+                    "https://example.org/a(b_(c))"):
+            with self.subTest(url=url):
+                review = dict(VALID_REVIEW, summary=[f"Checks {url} for updates.", "Tests pass."],
+                              risks=[f"See {url}, then retry."], suggestions=[f"Check {url}."])
+                self.assertEqual(mod.validate_structured(review), [])
+                markdown = mod.render_markdown(review)
+                self.assertEqual(re.findall(r"<(https?://[^>]+)>", markdown), [url] * 3)
+                rendered.append((markdown, review, [url] * 3))
+        self.assertEqual(mod._inline_markdown("See (https://example.org/a(b))."),
+                         "See (<https://example.org/a(b)>).")
+        self.check_gfm(rendered)
+
+    @staticmethod
+    def check_gfm(rendered):
         if os.environ.get("CLAUDE_REVIEW_TEST_GFM") == "1":
             script = Path(__file__).with_name("check_gfm.mjs").read_text(encoding="utf-8")
             subprocess.run(["node", "--input-type=module", "-e", script],
@@ -1013,6 +1037,27 @@ class TestMain(unittest.TestCase):
             self.assertIn("may have been created", err)
             self.assertEqual(publish()[0], 0)
             self.assertEqual(writes, ["POST", "PATCH"])
+
+    def test_malformed_comment_response_exits_3_without_retry(self):
+        for method, existing_id in (("POST", None), ("PATCH", 42)):
+            for body in (b"", b"{", b"null", b"[]", b"{}", b'{"message":"not created"}',
+                         b'{"html_url":42}', b'{"html_url":" "}'):
+                with self.subTest(method=method, body=body), \
+                     mock.patch.object(mod.urllib.request, "urlopen",
+                                       return_value=FakeResponse(body)) as send:
+                    code, out, err = self.run_main(
+                        ["--pr", "o/r#1", "--post"], fetch=self.synthetic_fetch,
+                        resolve_backend=mock.Mock(return_value="api"),
+                        generate_review=mock.Mock(return_value=VALID_REVIEW),
+                        github_token=mock.Mock(return_value="token"),
+                        find_existing_review_comment=mock.Mock(return_value=existing_id))
+                    self.assertEqual((code, out), (3, ""), err)
+                    self.assertIn("response", err)
+                    self.assertIn("Check the PR before retrying", err)
+                    if method == "POST":
+                        self.assertIn("may have been created", err)
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[0].get_method(), method)
 
     def test_post_fetch_error_exits_3(self):
         code, _, err = self.run_main(

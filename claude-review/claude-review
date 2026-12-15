@@ -254,6 +254,12 @@ def _decode_body(raw, limit=300):
     return raw[:limit].decode("utf-8", "replace")
 
 
+def _comment_response_error(method, detail):
+    action = "created" if method == "POST" else "updated"
+    return FetchError("%s. The comment may have been %s. Check the PR before retrying."
+                      % (detail, action))
+
+
 def _api_call(url, method="GET", payload=None,
               accept="application/vnd.github+json", timeout=60,
               attempts=FETCH_ATTEMPTS, want_json=True, label="GitHub API"):
@@ -296,8 +302,8 @@ def _api_call(url, method="GET", payload=None,
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
             if method == "POST":
-                raise FetchError("network error for %s: %s. The comment may have been created. "
-                                 "Check the PR before retrying." % (url, exc)) from exc
+                detail = "network error for %s: %s" % (url, exc)
+                raise _comment_response_error(method, detail) from exc
             last_error = FetchError(
                 "network error for %s (attempt %d/%d): %s" % (url, attempt, attempts, exc))
             if attempt < attempts:
@@ -309,7 +315,10 @@ def _api_call(url, method="GET", payload=None,
     try:
         return json.loads(raw.decode("utf-8", "replace"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise FetchError("invalid JSON response from %s: %s" % (url, exc))
+        detail = "invalid JSON response from %s: %s" % (url, exc)
+        if method in ("POST", "PATCH"):
+            raise _comment_response_error(method, detail) from exc
+        raise FetchError(detail) from exc
 
 
 def api_get_json(url):
@@ -875,6 +884,7 @@ def normalize_structured(review):
 def _autolink(token):
     """Keep prose punctuation outside a GFM autolink, including unmatched closers."""
     excess = {b: token.count(b) - token.count(a) for a, b in ("()", "[]", "{}")}
+    query = token.find("?")
     end = len(token)
     while end:
         char = token[end - 1]
@@ -882,7 +892,12 @@ def _autolink(token):
             if excess[char] <= 0:
                 break
             excess[char] -= 1
-        elif char not in ".,;:!?\"'" and unicodedata.category(char) not in ("Pi", "Pf", "Ps", "Pe"):
+        elif query != -1 and query < end - 1 and (
+                char == "'" or (char in ",;:" and token[end - 2] == "=")):
+            # An apostrophe can close a quoted query value. A delimiter
+            # immediately after '=' can be the entire value.
+            break
+        elif char not in ".,;:!?\"'」』" and unicodedata.category(char) != "Pf":
             break
         end -= 1
     return "<%s>%s" % (token[:end], token[end:])
@@ -1112,9 +1127,14 @@ def post_review_comment(owner, repo, number, body):
         edit_url = "https://api.github.com/repos/%s/%s/issues/comments/%s" % (
             owner, repo, existing_id)
         result = api_patch_json(edit_url, {"body": full_body})
-        return result.get("html_url", edit_url), False
-    result = api_post_json(url, {"body": full_body})
-    return result.get("html_url", url), True
+    else:
+        result = api_post_json(url, {"body": full_body})
+    html_url = result.get("html_url") if isinstance(result, dict) else None
+    if not isinstance(html_url, str) or not html_url.strip():
+        method = "POST" if existing_id is None else "PATCH"
+        detail = "invalid %s response: missing or invalid comment html_url" % method
+        raise _comment_response_error(method, detail)
+    return html_url, existing_id is None
 
 
 # --------------------------------------------------------------------------

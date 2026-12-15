@@ -1,4 +1,4 @@
-// Optional integration check for test_summary_rendering_matrix.
+// Optional GFM integration checks for reviews and autolink destinations.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { unified } from "unified";
@@ -8,7 +8,7 @@ import html from "remark-rehype";
 
 const renderer = unified().use(parse).use(gfm).use(html);
 
-for (const [markdown, review] of JSON.parse(readFileSync(0, "utf8"))) {
+for (const [markdown, review, destinations] of JSON.parse(readFileSync(0, "utf8"))) {
   const hrefs = [];
   function visible(node) {
     if (node.type === "text") return node.value;
@@ -16,7 +16,19 @@ for (const [markdown, review] of JSON.parse(readFileSync(0, "utf8"))) {
     return node.children.map(visible).join("");
   }
 
-  const tree = renderer.runSync(renderer.parse(markdown));
+  const parsed = renderer.parse(markdown);
+  if (destinations) {
+    // Check literal link targets before remark-rehype encodes square brackets,
+    // including the brackets around IPv6 hosts.
+    const targets = [];
+    function collect(node) {
+      if (node.type === "link") targets.push(node.url);
+      node.children?.forEach(collect);
+    }
+    collect(parsed);
+    assert.deepEqual(targets, destinations);
+  }
+  const tree = renderer.runSync(parsed);
   const blocks = tree.children.filter(node => node.type === "element");
   assert.deepEqual(blocks.map(node => node.tagName), ["h2", "p", "h2", "ul", "h2", "ul", "p"]);
   const literal = text => text.replaceAll("`", "");
@@ -25,10 +37,16 @@ for (const [markdown, review] of JSON.parse(readFileSync(0, "utf8"))) {
     const rows = list.children.filter(node => node.tagName === "li");
     assert.deepEqual(rows.map(visible), items.map(literal));
   }
-  // The fixtures have bare URLs followed by whitespace or a sentence stop.
+  // The original matrix has bare URLs followed by whitespace or a sentence stop.
   // Compare destinations independently of the visible text and Markdown.
   const source = [...review.summary, ...review.risks, ...review.suggestions].join(" ");
   const urls = source.match(/https?:\/\/\S+/gi) ?? [];
-  assert.deepEqual(hrefs, urls.map(url => url.replace(/[.!?]$/, "")
-    .replaceAll("[", "%5B").replaceAll("]", "%5D")));
+  const expected = destinations ?? urls.map(url => url.replace(/[.!?]$/, ""));
+  // Accept intact brackets if a renderer preserves them in IPv6 hosts.
+  assert.equal(hrefs.length, expected.length);
+  expected.forEach((url, i) => {
+    if (!destinations || hrefs[i] !== url) {
+      assert.equal(hrefs[i], url.replaceAll("[", "%5B").replaceAll("]", "%5D"));
+    }
+  });
 }
