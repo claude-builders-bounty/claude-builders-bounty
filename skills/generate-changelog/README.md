@@ -39,36 +39,41 @@ the draft before updating the changelog.
 
 Preview the generated section with `--stdout`. It omits the existing file.
 When writing, the script looks for a line containing exactly `# Changelog`.
-It inserts a new version after the introduction, before the first level-two
-heading or the final reference definitions.
+It inserts a new version after the introduction, before the next `#` or
+`##` heading or the final reference definitions.
 
-A matching section is **replaced in place, including manual notes**.
+A matching level-two section is **replaced in place, including manual notes**.
 For example, `--version 1.2` matches `## 1.2` and `## [1.2]`, with an optional
 suffix beginning with ` - ` (usually a date). The same rules apply to
-the default `Unreleased`. Brackets are retained. Replacement ends at the
-next level-two heading or the end of the file. In the last section, the
-first link definition such as `[1.2]: URL` and everything after it are kept.
-The first line sets LF or CRLF for the merged file.
+the default `Unreleased`. Brackets are retained. The next `#` or `##` heading
+ends the replacement. A release written as `# 1.2` is protected but cannot
+itself be updated by version. In the last section, the first link definition
+such as `[1.2]: URL` and everything after it are kept. The first line sets
+LF or CRLF for the merged file.
 
-For reliable updates, put `##` at the start of the line. Spaces or tabs
-can separate it from the title. Headings indented by up to three spaces
-still mark section boundaries. After a list, a matching heading indented
-by two or three spaces might belong to a list item, even after a blank
-line. Move the heading to the left margin if it starts a release.
+Put headings at the left margin, with spaces or tabs before the title.
+Up to three leading spaces are recognized. If the heading immediately
+after the draft has two or three leading spaces, the script removes those
+spaces so the heading stays outside the last generated bullet. If that
+heading or the target might already belong to a list, the merge stops.
 
-**The script refuses structurally ambiguous updates.** It exits with
-status 1 and leaves the original file untouched. Use `--stdout` to get
-the draft for a manual update. The line parser ignores examples inside
-top-level backtick or tilde fences. It cannot fully parse nested Markdown
-or HTML. These patterns can stop a merge even in valid documents.
+**Structurally ambiguous updates exit with status 1 and leave the file
+untouched.** Use `--stdout` to get the draft for a manual update. The
+line parser skips examples inside top-level backtick and tilde fences.
+It treats inline code such as ```` ```foo``` ```` in a bullet as text.
 
-- Code fences on list markers or possible list continuations, unclosed
-  fences, and matching headings that may be inside lists.
-- Multiline HTML comments and possible multiline link labels. Single-line
-  reference labels may contain escaped brackets such as `[pkg\]]: /docs`.
-- Possible Setext headings. Leave a blank line before a horizontal rule
-  made of hyphens so it cannot be mistaken for an underline.
+List fences and HTML blocks starting with `pre`, `iframe`, `div`, `details`,
+`textarea`, `script` or `style` can hide release boundaries. The script can
+insert or refresh a version above them when it can copy the remaining
+history intact. It stops if it encounters one before the insertion point,
+inside the section being replaced, or before another possible match.
+A separate paragraph at the left margin after a blank line ends a list.
 
+This is a partial Markdown parser. Even valid documents can trigger a
+refusal for unclosed fences, multiline HTML comments, possible multiline
+link labels or Setext headings. Single-line labels can contain escaped
+brackets such as `[pkg\]]: /docs`. Leave a blank line before a horizontal
+rule made of hyphens so it cannot be mistaken for an underline.
 A missing `# Changelog` header or multiple matches also stop the update.
 
 `--force` replaces the **entire file**. Directories, symlinks and other
@@ -168,6 +173,17 @@ allowing for the generation date.
 
 ```bash
 REQUESTS_REPO=/path/to/requests bash tests/run-tests.sh
+```
+
+For the optional full-document regressions, save these three snapshots
+in a directory as [`parcel.md`](https://raw.githubusercontent.com/parcel-bundler/parcel/59484858a1a0bcbb71f74088956bb437a2db6505/CHANGELOG.md),
+[`sentry.md`](https://raw.githubusercontent.com/getsentry/sentry-javascript/36039d2242f883450ea5e1e6961e5e380cc5dcbb/CHANGELOG.md)
+and [`prisma.md`](https://raw.githubusercontent.com/prisma/prisma/b6405890931ca955a2f9417617444aa7dab33b22/CHANGELOG.md).
+The tests work on temporary copies, compare the preserved history and
+repeat each update to check that the second run leaves the file unchanged.
+
+```bash
+REAL_CHANGELOGS=/path/to/snapshots bash tests/run-tests.sh
 ```
 
 ## Sample

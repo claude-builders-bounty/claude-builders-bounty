@@ -17,6 +17,11 @@ if [ -n "$REQUESTS_REPO" ]; then
   REQUESTS_REPO="$(cd "$REQUESTS_REPO" && pwd)" || exit 1
 fi
 
+REAL_CHANGELOGS="${REAL_CHANGELOGS:-}"
+if [ -n "$REAL_CHANGELOGS" ]; then
+  REAL_CHANGELOGS="$(cd "$REAL_CHANGELOGS" && pwd)" || exit 1
+fi
+
 PASS=0
 FAIL=0
 TMPROOT=""
@@ -475,20 +480,93 @@ check_refusal() {
 for heading in '  ## [1.0]' $'##\t[1.0]' '   ##   [1.0]'; do
   printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$heading" > "$file"
   cp "$file" "$R/original"
-  tail -n 5 "$file" > "$R/history"
+  # The next heading must stay outside the generated bullet list.
+  tail -n 5 "$file" | sed '1s/^  *#/#/' > "$R/history"
   run_cl "$R"
-  check "keep release starting with $heading" "$([ "$RC" -eq 0 ] && ! grep -q Draft "$file" && tail -n 5 "$file" | cmp -s - "$R/history"; echo $?)"
+  check "keep top-level release starting with $heading" "$([ "$RC" -eq 0 ] && ! grep -q Draft "$file" && tail -n 5 "$file" | cmp -s - "$R/history"; echo $?)"
   cp "$file" "$R/first"
   run_cl "$R"
   check "stable update before $heading" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
-  if [[ "$heading" == '  '* ]]; then
-    # After generation this heading could belong to the new bullet list.
-    check_refusal "refuse $heading after generated list" 'list' --version 1.0
-    cp "$R/original" "$file"
-  fi
   run_cl "$R" --version 1.0
-  check "replace $heading in place" "$([ "$RC" -eq 0 ] && grep -q '^## \[1.0\] - ' "$file" && ! grep -q 'REAL NOTES' "$file" && grep -q '^Old$' "$file"; echo $?)"
+  check "replace normalized $heading in place" "$([ "$RC" -eq 0 ] && grep -q '^## \[1.0\] - ' "$file" && ! grep -q 'REAL NOTES' "$file" && grep -q '^Old$' "$file"; echo $?)"
+  if [[ "$heading" == '  '* ]]; then
+    cp "$R/original" "$file"
+    run_cl "$R" --version 1.0
+    check "replace original $heading in place" "$([ "$RC" -eq 0 ] && grep -q '^## \[1.0\] - ' "$file" && ! grep -q 'REAL NOTES' "$file" && grep -q '^Old$' "$file"; echo $?)"
+  fi
 done
+
+# Check the entire history after a merge, then repeat the same operation.
+check_history() {
+  local name="$1" boundary="$2"
+  shift 2
+  sed -n "/^$boundary/,\$p" "$file" > "$R/history"
+  run_cl "$R" "$@"
+  if [ "$RC" -eq 0 ] && [ -s "$R/history" ] && grep -q 'release patch' "$file" &&
+     sed -n "/^$boundary/,\$p" "$file" | cmp -s - "$R/history"; then
+    cp "$file" "$R/first"
+    run_cl "$R" "$@"
+    if [ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; then
+      ok "$name"
+      return
+    fi
+  fi
+  bad "$name"
+}
+
+printf '# Changelog\n\n## Unreleased\nDraft\n\n# 1.0\nREAL NOTES\n\n## 0.9\nOld\n' > "$file"
+check_history "Parcel: an H1 ends replacement" '# 1\.0$'
+
+cat > "$file" <<'MD'
+# Changelog
+
+## 1.0
+REAL NOTES
+
+- Example
+
+  ```js
+  foo()
+  ```
+
+## 0.9
+Old
+MD
+check_history "insert before release with list example" '## 1\.0$'
+check_refusal "do not replace across a list fence" 'list' --version 1.0
+check_refusal "do not select a match beyond a list fence" 'list' --version 0.9
+
+printf '# Changelog\n\n## Unreleased\n- Fix\n\nNew paragraph.\n\n  ```js\n  foo()\n  ```\n\n## 1.0\nOld\n' > "$file"
+check_history "independent paragraph ends list before fence" '## 1\.0$'
+printf '# Changelog\n\n## Unreleased\n- Fix\ncontinued\n  ## 1.0\nOld\n' > "$file"
+check_refusal "lazy continuation does not end a list" 'list'
+printf '# Changelog\n\n## Unreleased\n- Draft\n\n  ## [1.0]\nREAL NOTES\n' > "$file"
+check_refusal "do not promote ambiguous list heading" 'list'
+check_refusal "do not replace ambiguous list heading" 'list' --version 1.0
+
+for tag in pre iframe div details textarea PRE script style; do
+  printf '# Changelog\n\n## 1.0\n\n<%s>\n## Unreleased\n</%s>\n\nREAL NOTES\n\n## 0.9\nOld\n' "$tag" "$tag" > "$file"
+  check_refusal "ignore apparent target inside <$tag>" 'HTML block at line 5'
+done
+printf '# Changelog\n\n## Unreleased\nDraft\n\n<pre>\n~~~\n</pre>\n\n## 1.0\nREAL NOTES\n\n<pre>\n~~~\n</pre>\n\n## 0.9\nOld\n' > "$file"
+check_refusal "never pair fence markers across HTML blocks" 'HTML block at line 6'
+
+printf '# Changelog\n\n## Unreleased\nDraft\n\n  ## [1.0]\n\n  ~~~md\n  hello\n  ~~~\n\nREAL NOTES\n\n## 0.9\nOld\n' > "$file"
+tail -n 10 "$file" | sed '1s/^  ##/##/' > "$R/history"
+run_cl "$R"
+check "dedent the heading before its code can join the generated list" "$([ "$RC" -eq 0 ] && grep -q 'release patch' "$file" && tail -n 10 "$file" | cmp -s - "$R/history"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R"
+check "dedented heading and code survive rerun" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+if [ -n "$REAL_CHANGELOGS" ]; then
+  cp "$REAL_CHANGELOGS/parcel.md" "$file" || exit 1
+  check_history "Parcel 2.9.0 keeps 2.8.3 and older releases" '# \[2\.8\.3\]' --version 2.9.0
+  cp "$REAL_CHANGELOGS/sentry.md" "$file" || exit 1
+  check_history "Sentry: refresh Unreleased above examples" '## 11\.27\.0$'
+  cp "$REAL_CHANGELOGS/prisma.md" "$file" || exit 1
+  check_history "Prisma: insert before examples" '## v8\.0\.0-rc\.28$'
+fi
 
 for boundary in $'[1.0]\n-----' $'[1.0]\n  ===' $'1.2\n---' $'- Fixed an issue\n---'; do
   printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$boundary" > "$file"
@@ -584,6 +662,11 @@ check "preserve preamble and escaped reference block" "$([ "$RC" -eq 0 ] && ! gr
 cp "$file" "$R/first"
 run_cl "$R"
 check "escaped reference round trip" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+printf '%s\n' '[pkg]: /path\(1\)' > "$R/links"
+printf '# Changelog\n\n## Unreleased\nDraft\n\n' > "$file"
+cat "$R/links" >> "$file"
+run_cl "$R"
+check "preserve escaped parentheses in link destination" "$([ "$RC" -eq 0 ] && tail -n 1 "$file" | cmp -s - "$R/links"; echo $?)"
 printf '# Changelog\n\n## Unreleased\nDraft\n\n[two\nlines]: /REAL\n\n[ok]: /other\n' > "$file"
 check_refusal "refuse multiline reference label" 'link label'
 
@@ -592,7 +675,19 @@ run_cl "$R" --version '  ' --force
 check "blank version rejected before writing" "$([ "$RC" -eq 1 ] && contains "$OUT" 'needs a value' && cmp -s "$file" "$R/first"; echo $?)"
 
 # --------------------------------------------------------------------------
-# 17. Signature diagnostics must never become part of a hash
+# 17. Inline code in generated bullets
+# --------------------------------------------------------------------------
+R="$(new_repo inline)"
+commit "$R" 'fix: ```foo``` now works'
+file="$R/CHANGELOG.md"
+run_cl "$R"
+check "generate triple-backtick inline code" "$([ "$RC" -eq 0 ] && grep -Fq -- '- ```foo``` now works' "$file"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R"
+check "regenerate triple-backtick inline code" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+# --------------------------------------------------------------------------
+# 18. Signature diagnostics must never become part of a hash
 # --------------------------------------------------------------------------
 R="$(new_repo signatures)"
 commit "$R" 'fix: signed entry'

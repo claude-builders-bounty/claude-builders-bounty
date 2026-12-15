@@ -346,6 +346,24 @@ merge_changelog() {
       failed = 1
       exit 1
     }
+    function target(text) {
+      return matches(text, "## " version) || matches(text, "## [" version "]")
+    }
+    function fence_marker(text, marker) {
+      if (!match(text, /^(```+|~~~+)/)) return ""
+      marker = substr(text, 1, RLENGTH)
+      # A backtick in the info string rules out a backtick fence.
+      if (substr(marker, 1, 1) == "`" && index(substr(text, RLENGTH + 1), "`")) return ""
+      return marker
+    }
+    function protect_tail(reason) {
+      # Only skip parsing if the entire remaining text will be copied.
+      # A later apparent match would make that decision unsafe.
+      if (!first || (start && !stop)) refuse(reason, FNR)
+      opaque = reason
+      opened = FNR
+    }
+    BEGIN { version = ENVIRON["VERSION"] }
     FILENAME == "-" { draft[++size] = $0; next }
     {
       if (sub(/\r$/, "") && FNR == 1) cr = "\r"
@@ -353,27 +371,42 @@ merge_changelog() {
       # Inspect top-level Markdown without altering the original lines.
       line = $0
       sub(/^ ? ? ?/, "", line)
+      sub(/^##[ \t]+/, "## ", line)
+      if (opaque) {
+        if (target(line)) refuse(opaque " at line " opened " before possible version heading", FNR)
+        next
+      }
       if (fence != "") {
         # Same marker, at least the opening length, no trailing text.
         if (index(line, fence) == 1 && line ~ /^(`+|~+)[ \t]*$/) fence = ""
         next
       }
-      # A list fence can end implicitly with its item. Its closing marker
-      # must never open a top-level fence that hides the next release.
+      # A new paragraph at the left margin ends a list. A blank
+      # line alone does not, and lazy continuations need no indent.
+      if (/^[^ \t]/ && lines[FNR - 1] !~ /[^ \t]/) possible_list = 0
+      content = line
       if (line ~ /^([-+*]|[0-9]+[.)])([ \t]|$)/) {
         possible_list = 1
-        if (line ~ /^(([-+*]|[0-9]+[.)])[ \t]+)+(```|~~~)/)
-          refuse("code fence in a list", FNR)
-      }
-      nested = possible_list && /^  /
-      if (match(line, /^(```+|~~~+)/)) {
-        marker = substr(line, 1, RLENGTH)
-        if (substr(marker, 1, 1) == "~" || !index(substr(line, RLENGTH + 1), "`")) {
-          if (nested) refuse("possible list continuation fence", FNR)
-          fence = marker
-          opened = FNR
+        sub(/^(([-+*]|[0-9]+[.)])[ \t]+)+/, "", content)
+        if (fence_marker(content) != "") {
+          protect_tail("code fence in a list")
           next
         }
+      }
+      nested = possible_list && /^  /
+      marker = fence_marker(line)
+      if (marker != "") {
+        if (nested) protect_tail("possible list continuation fence")
+        else {
+          fence = marker
+          opened = FNR
+        }
+        next
+      }
+      # HTML blocks can hide both headings and apparent fence markers.
+      if (tolower(content) ~ /^[ \t]*<\/?(pre|iframe|div|details|textarea|script|style)([ \t>]|\/>|$)/) {
+        protect_tail("HTML block")
+        next
       }
       # A multiline comment could contain a template with apparent headings.
       comment = line
@@ -383,21 +416,20 @@ merge_changelog() {
       if (!header && $0 == "# Changelog") {
         header = FNR
         possible_list = 0
+        next
       }
       if (!header) next
       # An underline could start another release. Never discard it as notes.
       if (FNR > header + 1 && line ~ /^(=+|-+)[ \t]*$/ && lines[FNR - 1] ~ /[^ \t]/)
         refuse("possible Setext underline", FNR)
-      if (line ~ /^##([ \t]|$)/) {
-        sub(/^##[ \t]+/, "## ", line)
-        # Indented headings protect later notes, but cannot authorize
-        # replacement inside a possible list, even after a blank line.
+      # An H1 also ends a release, but only H2s are replaceable.
+      if (line ~ /^##?([ \t]|$)/) {
         if (!nested) possible_list = 0
         if (!first) first = FNR
         if (start && !stop) stop = FNR
+        if (nested) in_list[FNR] = 1
         refs = 0
-        version = ENVIRON["VERSION"]
-        if (matches(line, "## " version) || matches(line, "## [" version "]")) {
+        if (target(line)) {
           if (nested) refuse("version heading may be inside a list", FNR)
           if (start) refuse("duplicate version heading", FNR)
           start = FNR
@@ -426,6 +458,9 @@ merge_changelog() {
       if (!first) first = refs
       if (!start) start = stop = first
       if (!stop) stop = refs
+      # Two spaces would attach the next heading to the last draft bullet.
+      if (in_list[stop]) refuse("boundary heading may be inside a list", stop)
+      sub(/^  +#/, "#", lines[stop])
       for (i = 1; i < start; i++) print lines[i]
       if (lines[start - 1] != "") print ""
       for (i = 1; i <= size; i++) print draft[i]

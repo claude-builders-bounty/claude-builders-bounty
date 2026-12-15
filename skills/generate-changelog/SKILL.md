@@ -56,24 +56,28 @@ Then `/generate-changelog` is available in that project.
 
 Check the target section before writing. The preview only shows the draft.
 A merge requires an exact `# Changelog` line. New versions go after the
-introduction, before the first level-two heading or final link definitions.
+introduction, before the next `#` or `##` heading or final link definitions.
 
 The script replaces **all notes in the matching section**, including
 manual edits. It recognizes `## Unreleased`, `## [Unreleased]` and the same
 forms for a supplied version. Any suffix starting with ` - ` is allowed.
-The section ends at the next level-two heading or end of file. A final
-block from the first `[label]: URL` definition in the last section is kept.
-Use `##` at the left margin with spaces or tabs before the title.
-Headings indented by up to three spaces still mark section boundaries.
-Headings and references inside top-level backtick or tilde fences are
-ignored.
+The next `#` or `##` heading ends replacement. Only `##` headings can
+be updated by version. The first `[label]: URL` definition in the last
+section and everything after it are kept. Use headings at the left
+margin with spaces or tabs before the title. Up to three leading spaces
+are recognized. The script removes two or three leading spaces from
+the heading following the draft so it stays outside the generated list.
 
-**Structurally ambiguous updates are refused** with exit status 1 and
-the original file intact. The line parser cannot fully parse nested
-Markdown or HTML. It stops on suspected list fences, matching headings
-that may belong to a list, multiline HTML comments, possible multiline
-link labels, unclosed fences and possible Setext underlines. A missing
-header or duplicate match also stops the merge. Show the diagnostic
+The line parser ignores examples inside top-level code fences. It can
+copy list fences and HTML blocks in untouched history after the update.
+It refuses to parse through them to find a target or end a replacement.
+This applies to `pre`, `iframe`, `div`, `details`, `textarea`, `script` and
+`style` blocks. It does not fully parse nested Markdown or HTML.
+
+**Ambiguous merges exit with status 1 and leave the file intact.** Other
+causes include headings that may belong to a list, multiline HTML comments,
+possible multiline link labels, unclosed fences, possible Setext underlines,
+a missing header or a duplicate match. Show the diagnostic
 and offer the `--stdout` draft for manual integration. Use `--force` only
 when the user explicitly wants to replace the entire file. Symlinks and
 other non-regular targets are rejected. The script renames a temporary
