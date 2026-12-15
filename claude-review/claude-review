@@ -881,9 +881,10 @@ def normalize_structured(review):
     }
 
 
-def _autolink(token):
+def _autolink(token, preceding):
     """Keep prose punctuation outside a GFM autolink, including unmatched closers."""
     excess = {b: token.count(b) - token.count(a) for a, b in ("()", "[]", "{}")}
+    closing_quote = {"'": "'", "„": "“"}.get(preceding)
     query = token.find("?")
     end = len(token)
     while end:
@@ -892,6 +893,9 @@ def _autolink(token):
             if excess[char] <= 0:
                 break
             excess[char] -= 1
+        elif char == closing_quote:
+            # Only the outer quote belongs to the prose. The query may end in another.
+            closing_quote = None
         elif query != -1 and query < end - 1 and (
                 char == "'" or (char in ",;:" and token[end - 2] == "=")):
             # An apostrophe can close a quoted query value. A delimiter
@@ -910,8 +914,9 @@ def _inline_markdown(value):
 
     parts = value.split("`")
     for i in range(0, len(parts), 2):
-        parts[i] = "".join(_autolink(chunk) if j % 2 else escape(chunk)
-                           for j, chunk in enumerate(_URL.split(parts[i])))
+        chunks = _URL.split(parts[i])
+        parts[i] = "".join(_autolink(chunk, chunks[j - 1][-1:]) if j % 2 else escape(chunk)
+                           for j, chunk in enumerate(chunks))
     return "`".join(parts)
 
 

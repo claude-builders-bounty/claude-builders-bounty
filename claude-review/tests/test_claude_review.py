@@ -901,6 +901,23 @@ class TestMain(unittest.TestCase):
                          "See (<https://example.org/a(b)>).")
         self.check_gfm(rendered)
 
+    def test_quoted_autolink_destinations(self):
+        rendered = []
+        for text, url in (
+                ("See 'https://example.com/docs?lang=en'.", "https://example.com/docs?lang=en"),
+                ("See „https://example.com/docs“.", "https://example.com/docs"),
+                ("See 'https://example.org/People?$filter=Name%20eq%20'Alice_Smith''.",
+                 "https://example.org/People?$filter=Name%20eq%20'Alice_Smith'"),
+                ("See https://example.org/api?delimiter='.", "https://example.org/api?delimiter='")):
+            with self.subTest(text=text):
+                review = dict(VALID_REVIEW, summary=["Checks links.", "Tests pass."],
+                              risks=[text], suggestions=[text])
+                self.assertEqual(mod.validate_structured(review), [])
+                markdown = mod.render_markdown(review)
+                self.assertEqual(markdown.count(text.replace(url, f"<{url}>")), 2)
+                rendered.append((markdown, review, [url, url]))
+        self.check_gfm(rendered)
+
     @staticmethod
     def check_gfm(rendered):
         if os.environ.get("CLAUDE_REVIEW_TEST_GFM") == "1":
