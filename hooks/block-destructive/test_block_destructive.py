@@ -1304,6 +1304,25 @@ class TestClientAndShellRegressions(unittest.TestCase):
             "echo 'DROP TABLE x' | docker exec -ti app sqlite3 db",
         ], 2)
 
+    def test_compose_exec_subcommand_position(self):
+        self.check_commands([
+            "docker-compose --context qa -f exec exec db rm -rf cache",
+            "docker --context exec compose -p exec exec db rm -rf cache",
+        ], 2)
+        for compose in ("docker compose", "docker-compose"):
+            self.check_commands([
+                f"{compose} run --rm --entrypoint /bin/echo app docker exec db rm -rf cache",
+                f'{compose} run --rm app printf "%s " docker exec db git push --force',
+                f"echo 'DROP TABLE audit9;' | {compose} run --rm app echo docker exec db psql",
+                f"{compose} -p exec run --rm app echo docker exec db rm -rf cache",
+            ], 0)
+            self.check_commands([
+                f"{compose} -p exec exec -T db psql -c 'DROP TABLE audit9;'",
+                f"{compose} -p exec exec -T db psql <<< 'DROP TABLE audit9;'",
+                f"{compose} --profile exec --project-name=qa exec db git push --force",
+                f'{compose} run --rm --entrypoint /bin/echo app "$(git push --force)"',
+            ], 2)
+
     def test_compose_exec_stdin_defaults(self):
         sql = " db psql <<< 'DROP TABLE r8audit;'"
         self.check_commands(["docker --context compose exec" + sql], 0)

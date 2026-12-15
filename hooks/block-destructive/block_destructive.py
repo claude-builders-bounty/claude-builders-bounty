@@ -1437,17 +1437,30 @@ def _exec_command(exe_name, words):
     kubectl = exe_name == "kubectl"
     compose = exe_name == "docker-compose"
     i = 0
+    # A global option can itself have a value named "compose" or "exec".
+    docker_values = {"-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
+                     "--tlscacert", "--tlscert", "--tlskey"}
     if exe_name == "docker":
-        # A global option can itself have a value named "compose" or "exec".
-        global_values = {"-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
-                         "--tlscacert", "--tlscert", "--tlskey"}
         while i < len(words) and words[i].text.startswith("-"):
-            i += 2 if words[i].text in global_values else 1
-        compose = i < len(words) and words[i].text == "compose"
+            i += 2 if words[i].text in docker_values else 1
+        if i < len(words) and words[i].text == "compose":
+            compose = True
+            i += 1
 
-    while i < len(words) and words[i].text != "exec":
-        i += 1
-    if i >= len(words):
+    if compose:
+        # Only the subcommand counts. "exec" may be a project name or
+        # part of the arguments passed to another command such as run.
+        compose_values = docker_values | {
+            "-p", "--project-name", "-f", "--file", "--profile", "--env-file",
+            "--project-directory", "--workdir", "--ansi", "--parallel", "--progress",
+            "--insecure-registry",
+        }
+        while i < len(words) and words[i].text.startswith("-"):
+            i += 2 if words[i].text in compose_values else 1
+    else:
+        while i < len(words) and words[i].text != "exec":
+            i += 1
+    if i >= len(words) or words[i].text != "exec":
         return [], False
     i += 1
 
