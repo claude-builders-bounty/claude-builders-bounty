@@ -33,7 +33,7 @@ export function projectsForSession({ userId }: { userId: string }) {
         user_id: userId,
         created_at: new Date().toISOString(),
       };
-      db.prepare(
+      db.prepare<ProjectRow>(
         `INSERT INTO projects (id, name, user_id, created_at)
          VALUES (@id, @name, @user_id, @created_at)`,
       ).run(row);

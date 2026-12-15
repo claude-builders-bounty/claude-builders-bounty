@@ -12,6 +12,8 @@ TypeScript 5.9.3, better-sqlite3 13.2.0, Zod 4.6.7 and Vitest 5.1.2.
 npm warned about deprecated ESLint 9.39.5 and the driver's install script.
 The native driver ran the SQL tests. Linux and macOS were not exercised.
 
+`npm audit --omit=dev` flagged `next@15.5.29` (moderate) via its build dependency `postcss@8.4.31` (high). Advisories include GHSA-6g55-p6wh-862q and GHSA-r28c-9q8g-f849. No exploit path was demonstrated in the starter.
+
 ## Reproduce
 
 From a parent directory containing the clean clone as `release/` and an

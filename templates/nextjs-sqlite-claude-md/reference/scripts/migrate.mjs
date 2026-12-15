@@ -22,11 +22,16 @@ export function applyMigrations(db, dir = join(process.cwd(), "migrations")) {
     applied_at TEXT NOT NULL
   )`);
 
-  const applied = db.prepare("SELECT 1 FROM _migrations WHERE name = ?");
+  const applied = db.prepare("SELECT name FROM _migrations WHERE name GLOB ?").pluck();
   const record = db.prepare("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)");
   const apply = db.transaction((name, sql) => {
     // The IMMEDIATE write lock must cover the check as well as both writes.
-    if (applied.get(name)) return 0;
+    const previous = applied.all(name.slice(0, 4) + "_*");
+    const conflict = previous.find((entry) => entry !== name);
+    if (conflict) {
+      throw new Error(`Duplicate migration number: ${name} was already applied as ${conflict}`);
+    }
+    if (previous.length) return 0;
     db.exec(sql);
     record.run(name, new Date().toISOString());
     return 1;
