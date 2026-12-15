@@ -29,6 +29,15 @@ exits with a clear error if the output is still invalid. Model instructions
 and pull request data are kept separate in the prompt: the PR content sits
 between explicit BEGIN/END markers and is labelled untrusted.
 
+Each summary entry ends with one ASCII period, question mark or exclamation
+mark. Use single backticks around technical names in running text, as in
+`` Use `pkg.Class` for lookups. `` A span holds one technical token without
+spaces. The validator also accepts bare paths, versions, method calls,
+HTTP(S) URLs with queries and sentence-final dotted names such as
+`Fixes app.js.` This convention disambiguates internal dots from joined
+sentences. The renderer escapes Markdown delimiters in plain text to keep
+indexed calls and underscores visible.
+
 Submission for [issue #4](https://github.com/claude-builders-bounty/claude-builders-bounty/issues/4) (claude-builders-bounty).
 
 ---
@@ -120,8 +129,9 @@ strings and fragments are ignored):
 ### Comment identity
 
 With `--post`, the CLI matches the review marker and the comment author's
-login. For user tokens it obtains the login from `GET /user`. If that lookup
-fails (including HTTP 403), posting stops with exit code 3.
+login. For user tokens it obtains the login from `GET /user`. It searches
+pages of 100 comments until it finds the review or reaches the end. If
+either lookup fails (including HTTP 403), posting stops with exit code 3.
 
 For installation tokens, set `CLAUDE_REVIEW_BOT_LOGIN` in trusted configuration
 to the bot login that owns the token. This skips `GET /user`. The included

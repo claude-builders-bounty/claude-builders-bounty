@@ -42,9 +42,15 @@ extra text, duplicate keys, `NaN` or infinities.
 
 - Write `summary` as 2 or 3 strings describing what changed and why. Give
   each string one sentence with at least two words containing letters or
-  digits. End it with `.`, `!` or `?`. Internal dots in paths, identifiers
-  and versions are fine. Avoid periods followed by whitespace, including
-  abbreviations like `e.g.`, and internal `!` or `?` outside HTTP(S) URLs.
+  digits. End it with `.`, `!` or `?`.
+- Use single backticks around technical tokens such as `pkg.Class`,
+  `handlers[index]()` or `__iter__` in any field except confidence. Each
+  span must be one identifier, path, version or call without spaces.
+- In the summary, put sentence punctuation outside backticks. Use no other
+  sentence punctuation or abbreviations. Bare HTTP(S) URLs with queries,
+  paths, versions and method calls are allowed. A bare dotted name like
+  app.js is also allowed at the end of a sentence. In running text use
+  backticks around dotted names to distinguish them from joined sentences.
 - Give `risks` and `suggestions` at least one item each, one idea per item.
   Use `["None identified."]` for no risks and `["None."]` for no suggestions.
 - Set `confidence` to `"Low"`, `"Medium"` or `"High"`.

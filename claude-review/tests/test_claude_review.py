@@ -320,7 +320,7 @@ class TestStructuredValidation(unittest.TestCase):
     def test_indexed_call_survives_parsing_and_rendering(self):
         payload = json.dumps(dict(VALID_REVIEW, risks=["handlers[index]()"]))
         review = mod.parse_model_output(payload)
-        self.assertIn("- handlers[index]()", mod.render_markdown(review).splitlines())
+        self.assertIn(r"- handlers\[index\]()", mod.render_markdown(review).splitlines())
 
     def test_sentences_cannot_combine_into_a_link_definition(self):
         summary = ["[Changes follow.", "More changes]: https://example.com."]
@@ -536,6 +536,31 @@ class TestPosting(unittest.TestCase):
         self.assertTrue(sent.startswith(mod.COMMENT_MARKER))
         patch.assert_not_called()
 
+    def test_post_then_update_after_one_thousand_comments(self):
+        full = [{"body": "unrelated"}] * 100
+        existing = {"id": 1001, "body": mod.COMMENT_MARKER + "\r\nfirst",
+                    "user": {"login": "bot"}}
+        pages = [full] * 10 + [[]] + [full] * 10 + [[existing]]
+        with mock.patch.object(mod, "authenticated_login", return_value="bot"), \
+             mock.patch.object(mod, "api_get_json", side_effect=pages) as get, \
+             mock.patch.object(mod, "api_post_json", return_value={}) as post, \
+             mock.patch.object(mod, "api_patch_json", return_value={}) as patch:
+            self.assertTrue(mod.post_review_comment("o", "r", 1, "first")[1])
+            self.assertFalse(mod.post_review_comment("o", "r", 1, "second")[1])
+        self.assertEqual([call.args[0].split("&page=")[1] for call in get.call_args_list],
+                         [str(n) for n in range(1, 12)] * 2)
+        post.assert_called_once()
+        patch.assert_called_once_with("https://api.github.com/repos/o/r/issues/comments/1001",
+                                      {"body": mod.COMMENT_MARKER + "\nsecond"})
+
+    def test_incomplete_comment_scan_never_posts(self):
+        with mock.patch.object(mod, "authenticated_login", return_value="bot"), \
+             mock.patch.object(mod, "api_get_json",
+                               side_effect=[[{}] * 100] * 10 + [mod.FetchError("403")]), \
+             mock.patch.object(mod, "api_post_json") as post, self.assertRaises(mod.FetchError):
+            mod.post_review_comment("o", "r", 1, "body")
+        post.assert_not_called()
+
     def test_updates_existing_comment(self):
         comments = [{"id": 42, "body": mod.COMMENT_MARKER + "\nolder",
                      "user": {"login": "bot"}}]
@@ -644,16 +669,11 @@ class TestPosting(unittest.TestCase):
 class TestMain(unittest.TestCase):
     def run_main(self, argv, fetch=None, **patches):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(mod.sys, "stdout", out), \
-             mock.patch.object(mod.sys, "stderr", err):
-            with mock.patch.object(mod, "fetch_pull_request",
-                                   side_effect=fetch or (lambda *a: (_ for _ in ()).throw(
-                                       AssertionError("fetch should not be called")))):
-                for name, value in patches.items():
-                    patcher = mock.patch.object(mod, name, value)
-                    patcher.start()
-                    self.addCleanup(patcher.stop)
-                code = mod.main(argv)
+        if fetch is None:
+            fetch = AssertionError("fetch should not be called")
+        with redirect_stdout(out), redirect_stderr(err), \
+             mock.patch.multiple(mod, fetch_pull_request=mock.Mock(side_effect=fetch), **patches):
+            code = mod.main(argv)
         return code, out.getvalue(), err.getvalue()
 
     def synthetic_fetch(self, *args):
@@ -699,26 +719,117 @@ class TestMain(unittest.TestCase):
         self.assertEqual((code, out), (0, ""))
         self.assertIn("binary-only", err)
 
-    def test_committed_examples_round_trip(self):
+    def test_summary_rendering_matrix(self):
+        def run_review(review):
+            backend = mock.Mock(return_value=json.dumps(review))
+            post = mock.Mock(return_value=("u", True))
+            code, out, err = self.run_main(
+                ["--pr", "o/r#1", "--post"], fetch=self.synthetic_fetch,
+                resolve_backend=mock.Mock(return_value="api"), run_anthropic_api=backend,
+                post_review_comment=post)
+            return code, out, err, backend, post
+
+        packed = [
+            ['"Cache invalidated." Tests pass.', '"Build completed." Docs follow.'],
+            ["Cache changes.Tests pass.", "Build completes.Docs follow."],
+            ["**Cache invalidated.** Tests pass.", "**Build completed.** Docs follow."],
+            ["Cache changes.tests pass.", "Build completes.docs follow."],
+            ["Cache changes.È stabile.", "Build completes.È pronto."],
+            ["Cache changes。 Tests pass.", "Build completes。 Docs follow."],
+            ['Cache changes."Tests pass".', 'Build completes."Docs follow".'],
+        ]
+        packed.extend([f"Cache changes{mark} Tests pass.", "Build completes."]
+                      for mark in ("、", "！", "？", "…", "｡", "۔", "؟", "।", "․", "._", ".~~"))
+        packed.extend([first, "Tests pass."] for first in (
+            "Cache changes. Tests pass.", "One change!Two more.", "Is this?Yes indeed.",
+            "(Cache invalidated.) Tests pass.", "See https://example.com/a?b=1. Tests pass.",
+            "See https://example.com/a。Tests pass.", "See https://example.com/a.** Tests pass.",
+            "Cache `changes.` Tests pass.", "Cache `changes.Tests pass`.",
+            "Cache `changes`.Tests pass.", "Uses `pkg.Class.",
+            "Uses ``pkg.Class``.", "Try e.g. something here."))
+        invalid = [dict(VALID_REVIEW, summary=summary) for summary in packed]
+        invalid.extend(dict(VALID_REVIEW, risks=[risk]) for risk in (
+            "[risk]()", "[risk](url)", "<123@example.com>", "[[risk]]()", "[a [nested] label]()"))
+        invalid.extend(dict(VALID_REVIEW, confidence=value) for value in (
+            " Low ", "\nHigh\t", "\u2028Medium\u2029", "High\u00a0", "medium", "HIGH"))
+        for review in invalid:
+            with self.subTest(invalid=review):
+                code, out, err, backend, post = run_review(review)
+                self.assertEqual((code, out, backend.call_count), (5, "", 2), err)
+                self.assertIn("IMPORTANT", backend.call_args.args[0])
+                post.assert_not_called()
+
+        sentences = [
+            "Uses pkg.Class.", "Uses System.Text.Json.", "Uses process.env.NODE_ENV.",
+            "Updates src/Cache.Tests.cs.", "Adds README.MD.", "Fixes app.js.",
+            "Handles v1.2.3.", "Uses Python 3.12.", "Checks test/app.render.js.",
+            "Calls RequestsCookieJar.popitem().", "Calls RequestsCookieJar.popitem.",
+            "Calls handlers[index]().", "Uses __iter__.", "See https://example.com/a.B?x=1.",
+            "See https://example.com/a?b=1.", "Ships version 1.2.3.", "Coverage good?",
+            "Checks app.render.js.", "Uses v1.2.3 with defaults.", "Checks src/Cache.Tests.cs first.",
+            "See https://example.com/a.B?x=1 for details.",
+        ]
+        identifiers = ("pkg.Class", "System.Text.Json", "process.env.NODE_ENV",
+                       "src/Cache.Tests.cs", "README.MD", "RequestsCookieJar.popitem",
+                       "handlers[index]()", "__iter__", "CookieJar.__iter__")
+        sentences.extend(f"Uses `{name}` in tests." for name in identifiers)
+        cases = [dict(VALID_REVIEW, summary=[sentence, "Tests pass."]) for sentence in sentences]
+        literals = ["handlers[index]()", "see[risk]()", "__iter__", "CookieJar.__iter__"]
+        cases.append(dict(VALID_REVIEW, confidence="Low", risks=literals,
+                          suggestions=[f"Use `{name}`." for name in literals]))
+        for _, example in self.example_reviews():
+            self.assertEqual(len(example["summary"]), 3)
+            cases.append(example)
+
+        rendered = []
+        for review in cases:
+            with self.subTest(valid=review):
+                code, markdown, err, backend, post = run_review(review)
+                self.assertEqual(code, 0, err)
+                backend.assert_called_once()
+                post.assert_called_once()
+                self.assertTrue(post.call_args.args[-1].endswith(markdown.rstrip()))
+                rendered.append((markdown, review))
+                # Check literal delimiters even when running without Node.
+                lines = markdown.splitlines()
+                for token in re.findall(r"`[^`]+`", " ".join(review["summary"])):
+                    self.assertIn(token, lines[1])
+                if review["risks"] == literals:
+                    self.assertEqual(lines[4:8], [r"- handlers\[index\]()", r"- see\[risk\]()",
+                                                 r"- \_\_iter\_\_", r"- CookieJar.\_\_iter\_\_"])
+                    for name in literals:
+                        self.assertIn(f"- Use `{name}`.", lines)
+        if os.environ.get("CLAUDE_REVIEW_TEST_GFM") == "1":
+            script = Path(__file__).with_name("check_gfm.mjs").read_text(encoding="utf-8")
+            subprocess.run(["node", "--input-type=module", "-e", script],
+                           input=json.dumps(rendered).encode(), check=True)
+
+    def example_reviews(self):
         examples = Path(TOOL_PATH).parent / "examples"
         for filename in ("expressjs-express-pr-7626-review.md", "psf-requests-pr-7513-review.md"):
-            with self.subTest(filename=filename):
-                expected = (examples / filename).read_text(encoding="utf-8")
-                summary, risks, suggestions, confidence = expected.split("\n\n")
-                payload = json.dumps({
-                    "summary": re.split(r"(?<=[.!?])\s+", summary.splitlines()[1]),
-                    "risks": [line[2:] for line in risks.splitlines()[1:]],
-                    "suggestions": [line[2:] for line in suggestions.splitlines()[1:]],
-                    "confidence": confidence.split()[-1],
-                })
+            expected = (examples / filename).read_text(encoding="utf-8")
+            summary, risks, suggestions, confidence = expected.split("\n\n")
+            yield expected, {
+                "summary": re.split(r"(?<=[.!?])\s+", summary.splitlines()[1]),
+                "risks": [line[2:] for line in risks.splitlines()[1:]],
+                "suggestions": [line[2:] for line in suggestions.splitlines()[1:]],
+                "confidence": confidence.split()[-1],
+            }
+
+    def test_committed_examples_round_trip(self):
+        for expected, example in self.example_reviews():
+            with self.subTest(summary=example["summary"]), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "review.md"
+                payload = json.dumps(example)
                 review = mod.parse_model_output(payload)
                 self.assertEqual(mod.render_markdown(review) + "\n", expected)
                 backend = mock.Mock(return_value=payload)
                 code, out, err = self.run_main(
-                    ["--pr", "o/r#1"], fetch=self.synthetic_fetch,
+                    ["--pr", "o/r#1", "--output", str(target)], fetch=self.synthetic_fetch,
                     resolve_backend=mock.Mock(return_value="api"), run_anthropic_api=backend)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out, expected)
+                self.assertEqual(target.read_bytes(), expected.encode("utf-8"))
                 backend.assert_called_once()
 
     def test_unsafe_review_cannot_reach_post(self):

@@ -28,6 +28,18 @@ validates it, and checks that both the renderer and CLI reproduce the exact
 Markdown, including the final newline. Run it from the repository root with
 `python -B -m unittest discover -s claude-review/tests -k committed_examples`.
 
+Single backticks were added to technical tokens in these examples to
+disambiguate dotted names and preserve brackets and underscores on GitHub.
+The wording and technical claims are unchanged by this formatting step.
+
+For an optional rendering check, install `unified`, `remark-parse`,
+`remark-gfm` and `remark-rehype` in a temporary directory with npm. From
+that directory, set `CLAUDE_REVIEW_TEST_GFM=1` and run
+`python -B -m unittest discover -s /path/to/claude-review/tests -k summary_rendering_matrix`.
+The matrix compares the visible summary and list items in the rendered
+HTML tree with the input text. The default suite uses only Python's standard
+library and checks the Markdown delimiters directly.
+
 Every technical claim in these reviews was manually checked against the real
 diff and the upstream sources before committing: expressjs/express#7626
 (head `4ccd3d8`, 2 files, +131/-2, seven new tests in `test/app.render.js`,

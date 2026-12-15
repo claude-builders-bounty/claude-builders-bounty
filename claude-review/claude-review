@@ -89,10 +89,15 @@ fences, matching exactly this contract:
 Contract rules (validated automatically; invalid output is rejected):
 - "summary": an array of EXACTLY 2 or 3 strings. Each string is one complete
   sentence ending with ".", "!" or "?" and describing what this pull request
-  does and why. Use at least two words per sentence. Internal dots in paths,
-  identifiers and versions and query strings in URLs are fine. Do not join
-  sentences, use internal "!" or "?" outside URLs, or follow a period with
-  whitespace inside a sentence (avoid abbreviations like "e.g. ").
+  does and why. Use at least two words per sentence.
+- Use single backticks around technical tokens such as `pkg.Class`,
+  `handlers[index]()` or `__iter__` in any field except confidence. Each
+  span must be one identifier, path, version or call without spaces.
+- In the summary, put sentence punctuation outside backticks. Use no other
+  sentence punctuation or abbreviations. Bare HTTP(S) URLs with queries,
+  paths, versions and method calls are allowed. A bare dotted name like
+  app.js is also allowed at the end of a sentence. In running text use
+  backticks around dotted names to distinguish them from joined sentences.
 - "risks": an array of 1 or more non-empty strings (bulleted-list items, one
   idea each, no newlines): correctness, security, performance or compatibility
   risks, referencing file names from the diff. If there are none, use exactly
@@ -672,10 +677,25 @@ def extract_json_object(text):
 _INVISIBLE_CODEPOINTS = frozenset((0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0))
 _BLOCK_PREFIX = re.compile(r"^(?:[#>]|[-*+]\s|\d+[.)]\s|\[[ xX]\]\s)")
 _HTML = re.compile(r"<[A-Za-z/!?]|<[^<>\s@]+@[^<>\s@]+>|&(?:#(?:[xX][\da-fA-F]+|\d+)|[A-Za-z]\w*);")
-# Allow indexed calls like handlers[index](), but reject standalone [label]().
-_LINK = re.compile(r"!\[|\]\((?!\))|^\[.*?\]:|(?<![A-Za-z0-9_$])\[[^\[\]]*\]\(\)")
+# An indexed call also looks like a Markdown link. Allow the technical
+# form only, then escape its brackets when rendering plain text.
+_INDEXED_CALL = re.compile(r"(?<=[\w$])\[[\w$.]+\]\(\)")
+_LINK = re.compile(r"!\[|\]\(|^\[.*?\]:")
+_CODE_TOKEN = re.compile(r"(?:\.{0,2}/)?[\w$-]+(?:[./][\w$-]+)*(?:\[[\w$.]+\])?(?:\([\w$,]*\))?")
+_DOTTED_NAME = re.compile(r"[\w$-]+(?:\.[\w$-]+)+")
+_PATH = re.compile(r"(?:\.{0,2}/)?(?:[\w.-]+/)+[\w-]+(?:\.[\w-]+)*")
+_VERSION = re.compile(r"[vV]?\d+(?:\.\d+)+")
+_URL = re.compile(r"https?://[^\s`<>]+", re.I)
+_SENTENCE_MARK = re.compile(r"[.!?]")
+# The contract uses ASCII sentence endings. Reject common non-ASCII
+# alternatives anywhere, including immediately after a URL.
+_UNICODE_STOP = re.compile(r"[。、！？｡…․‥؟۔։।॥‽‼⁇⁈⁉﹒﹖﹗．]")
 
 _EXPECTED_KEYS = ("summary", "risks", "suggestions", "confidence")
+
+
+def _has_link(value):
+    return _LINK.search(_INDEXED_CALL.sub("", value))
 
 
 def _text_problems(value, label):
@@ -697,10 +717,13 @@ def _text_problems(value, label):
     if not any(char.isalnum() for char in value):
         return ["%s must contain visible letters or numbers" % label]
     value = value.strip()
-    if _BLOCK_PREFIX.match(value) or _HTML.search(value) or _LINK.search(value):
+    if _BLOCK_PREFIX.match(value) or _HTML.search(value) or _has_link(value):
         return ["%s contains HTML or Markdown structure" % label]
     if "```" in value or "~~~" in value:
         return ["%s contains a Markdown code-fence delimiter" % label]
+    parts = value.split("`")
+    if len(parts) % 2 == 0 or any(not _CODE_TOKEN.fullmatch(t) for t in parts[1::2]):
+        return ["%s must use backticks only around single technical tokens" % label]
     return []
 
 
@@ -715,6 +738,38 @@ def _list_item_problems(items, key):
         if found:
             return found
     return []
+
+
+def _has_internal_punctuation(sentence):
+    """Check all marks except the required final one, allowing technical tokens.
+
+    In running text a.b and two joined words are indistinguishable. Require
+    explicit code spans there. Keep bare names in terminal position for
+    compatibility with short summaries such as "Fixes app.js."
+    """
+    if _UNICODE_STOP.search(sentence):
+        return True
+    # Spans have already been checked by _text_problems. Never mask prose.
+    tokens = re.sub(r"`[^`]+`", "CODE", sentence[:-1]).split()
+    for i, token in enumerate(tokens):
+        if not _SENTENCE_MARK.search(token):
+            continue
+        if _URL.fullmatch(token):
+            # Keep query punctuation, but check for a stop after the URL.
+            if token.rstrip("\"'”’»)]}*_~")[-1] in ".!?":
+                return True
+            continue
+        name = token.rstrip(",;:")
+        if _PATH.fullmatch(name) or _VERSION.fullmatch(name):
+            continue
+        if i == len(tokens) - 1 and _DOTTED_NAME.fullmatch(token):
+            continue
+        # A qualified call can take several space-separated arguments.
+        callee, opening, rest = token.partition("(")
+        if opening and _DOTTED_NAME.fullmatch(callee) and not _SENTENCE_MARK.search(rest):
+            continue
+        return True
+    return False
 
 
 def validate_structured(review):
@@ -762,20 +817,13 @@ def validate_structured(review):
             if len(words) < 2:
                 problems.append("%s must contain at least two words" % label)
                 break
-            # A dot within a token is normal in filenames, identifiers and
-            # versions. Check whitespace boundaries before masking URLs so
-            # a URL ending a sentence cannot hide a second sentence.
-            if re.search(r"""[.!?]["'”’»)\]}]*\s""", sentence):
-                problems.append("%s contains more than one sentence or an abbreviation" % label)
-                break
-            without_urls = re.sub(r"\bhttps?://\S+", "URL", sentence[:-1], flags=re.I)
-            # Also catch sentences joined without a space, e.g. "changes.Tests".
-            if re.search(r"[!?]|\.[A-Z]", without_urls):
-                problems.append("%s contains internal sentence punctuation" % label)
+            if _has_internal_punctuation(sentence):
+                problems.append("%s contains internal sentence punctuation "
+                                "(use backticks around dotted names)" % label)
                 break
         else:
             # Joining individually valid sentences can form a link definition.
-            if _LINK.search(" ".join(sentence.strip() for sentence in summary)):
+            if _has_link(" ".join(sentence.strip() for sentence in summary)):
                 problems.append("the combined summary contains a Markdown link")
 
     for key in ("risks", "suggestions"):
@@ -802,15 +850,23 @@ def normalize_structured(review):
     }
 
 
+def _inline_markdown(value):
+    """Preserve validated code spans and keep Markdown syntax literal elsewhere."""
+    parts = value.split("`")
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"([\\*~_\[\]])", r"\\\1", parts[i])
+    return "`".join(parts)
+
+
 def render_markdown(review):
     """Render the validated structure as the required Markdown comment."""
     review = normalize_structured(review)
-    lines = ["## Summary of changes", " ".join(review["summary"]), ""]
+    lines = ["## Summary of changes", _inline_markdown(" ".join(review["summary"])), ""]
     lines.append("## Identified risks")
-    lines.extend("- %s" % risk for risk in review["risks"])
+    lines.extend("- %s" % _inline_markdown(risk) for risk in review["risks"])
     lines.append("")
     lines.append("## Improvement suggestions")
-    lines.extend("- %s" % tip for tip in review["suggestions"])
+    lines.extend("- %s" % _inline_markdown(tip) for tip in review["suggestions"])
     lines.append("")
     lines.append("**Confidence score:** %s" % review["confidence"])
     return "\n".join(lines)
@@ -966,8 +1022,10 @@ def find_existing_review_comment(owner, repo, number):
     login = authenticated_login()
     base = "https://api.github.com/repos/%s/%s/issues/%d/comments" % (
         owner, repo, number)
+    # Only a short page proves that no earlier review exists. A failed
+    # lookup must propagate to the caller before it can create a duplicate.
     page = 1
-    while page <= 10:
+    while True:
         comments = api_get_json("%s?per_page=100&page=%d" % (base, page))
         if not isinstance(comments, list):
             raise FetchError("unexpected comments response for PR #%d" % number)
@@ -983,7 +1041,6 @@ def find_existing_review_comment(owner, repo, number):
         if len(comments) < 100:
             return None
         page += 1
-    return None
 
 
 def post_review_comment(owner, repo, number, body):
