@@ -1304,6 +1304,54 @@ class TestClientAndShellRegressions(unittest.TestCase):
             "echo 'DROP TABLE x' | docker exec -ti app sqlite3 db",
         ], 2)
 
+    def test_compose_exec_stdin_defaults(self):
+        sql = " db psql <<< 'DROP TABLE r8audit;'"
+        self.check_commands(["docker --context compose exec" + sql], 0)
+        self.check_commands(["docker --context exec compose exec -T" + sql], 2)
+        for compose in ("docker compose", "docker-compose"):
+            self.check_commands([
+                f"{compose} exec -T db psql <<'SQL'\nDROP TABLE r8audit;\nSQL",
+                f"{compose} exec -T db mysql <<< 'DELETE FROM r8audit;'",
+                f"{compose} exec -T db bash <<'CMD'\nrm -rf r8audit\nCMD",
+                f"echo 'DROP TABLE r8audit;' | {compose} -f test.yml exec --no-tty db psql",
+                f"{compose} exec --index 2 db psql <<< 'DROP TABLE r8audit;'",
+            ], 2)
+            self.check_commands([
+                f"{compose} exec -T --interactive=false db mysql <<< 'DELETE FROM r8audit;'",
+                f"echo 'DROP TABLE r8audit;' | {compose} exec -T -d db psql",
+                f"{compose} exec -T db psql <<< 'SELECT 1'",
+            ], 0)
+
+    def test_exec_short_option_groups(self):
+        self.check_commands([
+            "kubectl exec -qi demo -- psql <<'SQL'\nDROP TABLE r8audit;\nSQL",
+            "kubectl exec demo -iq -- mysql <<< 'TRUNCATE TABLE r8audit;'",
+            "docker exec -iuroot demo psql <<< 'DELETE FROM r8audit;'",
+            "docker exec -iu root demo psql <<< 'DELETE FROM r8audit;'",
+            "echo 'DROP TABLE r8audit;' | kubectl exec -ic sidecar demo -- psql",
+        ], 2)
+        for wrapper in ("docker exec {} demo", "kubectl exec {} demo --"):
+            for flags in ("-it=false", "-i -t=false"):
+                self.check_commands([wrapper.format(flags) + " psql <<< 'DROP TABLE r8pair;'"], 2)
+            self.check_commands([wrapper.format("-ti=false") + " psql <<< 'DROP TABLE r8pair;'"], 0)
+        self.check_commands([
+            "kubectl exec -csidecar demo -- psql <<< 'DROP TABLE r8pair;'",
+            "docker exec -teNOTE=interactive demo psql <<< 'DROP TABLE r8pair;'",
+        ], 0)
+
+    def test_detached_exec_ignores_only_local_stdin(self):
+        self.check_commands([
+            "echo 'DROP TABLE r8audit;' | docker exec -d -i demo psql",
+            "docker exec --interactive --detach demo mysql <<< 'TRUNCATE TABLE r8audit;'",
+            "docker exec -id demo bash <<'CMD'\nrm -rf r8audit\nCMD",
+        ], 0)
+        self.check_commands([
+            "docker exec -id=false demo psql <<< 'DROP TABLE r8audit;'",
+            "docker exec -di --detach=false demo psql <<< 'DROP TABLE r8audit;'",
+            "docker exec -di demo psql -c 'DROP TABLE r8audit;'",
+            "docker exec -di demo psql <<< \"$(git push --force)\"",
+        ], 2)
+
     def test_exec_disconnected_stdin_still_checks_arguments_and_substitutions(self):
         for wrapper in ("docker exec -u root db", "kubectl exec -n dev db --",
                         "docker exec --interactive=false app", "kubectl exec --stdin=false pod --",

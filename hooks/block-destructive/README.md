@@ -123,7 +123,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 232 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 235 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -265,12 +265,19 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   command takes precedence. The hook does not distribute inherited stdin
   across multiple commands or resolve values built from variables.
 - For SQL pipelines, heredocs and here-strings, `docker exec` and
-  `podman exec` need `-i`, `-it` or `--interactive` to forward input.
-  `kubectl exec` uses `-i`, `-it` or `--stdin`. For example, the hook checks
-  SQL piped to `docker exec -i app psql` or `kubectl exec -n dev -i pod -- psql`.
-  With forwarding omitted or disabled (`--interactive=false` or
-  `--stdin=false`), it still checks command arguments and substitutions
-  in the calling shell. The hook treats `helm exec` like `docker exec`.
+  `podman exec` need `-i` or `--interactive` to forward input. The hook
+  treats `helm exec` the same way. `kubectl exec` uses `-i` or `--stdin`.
+  The hook recognises grouped flags such as `kubectl exec -qi pod -- psql`
+  and `docker exec -iuroot db psql`. A value option consumes the rest of
+  its group, so the `i` in `-uadmin` or `-csidecar` is part of a name.
+  In `-it=false`, only `t` is disabled, just as in `-i -t=false`.
+- `docker compose exec` and `docker-compose exec` forward input by default.
+  `-T` (`--no-tty`) disables the pseudo-terminal and leaves stdin connected,
+  so the hook checks SQL piped to `docker compose exec -T db psql`.
+  Docker and Compose detach stdin with `-d` or `--detach`, even with `-i`.
+  When stdin is disconnected or disabled (`--interactive=false` or
+  `--stdin=false`), the hook still checks remote command arguments and
+  substitutions in the calling shell.
 - Wrapper support is partial. Unrecognised options with a separate value
   can hide the executable. For example, `xargs rm -rf` is checked, but
   `xargs -n 1 rm -rf`, `nice -n 10 rm -rf cache` and `find -exec` can pass.

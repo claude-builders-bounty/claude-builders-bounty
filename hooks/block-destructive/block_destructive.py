@@ -1434,17 +1434,33 @@ def _argv_and_stdin(words, stdin=None):
 
 def _exec_command(exe_name, words):
     """Return the remote command and whether exec forwards local stdin."""
-    start = next((i + 1 for i, w in enumerate(words) if w.text == "exec"), None)
-    if start is None:
+    kubectl = exe_name == "kubectl"
+    compose = exe_name == "docker-compose"
+    i = 0
+    if exe_name == "docker":
+        # A global option can itself have a value named "compose" or "exec".
+        global_values = {"-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
+                         "--tlscacert", "--tlscert", "--tlskey"}
+        while i < len(words) and words[i].text.startswith("-"):
+            i += 2 if words[i].text in global_values else 1
+        compose = i < len(words) and words[i].text == "compose"
+
+    while i < len(words) and words[i].text != "exec":
+        i += 1
+    if i >= len(words):
         return [], False
-    forward = False
-    stdin_flag = "--stdin" if exe_name == "kubectl" else "--interactive"
-    if exe_name == "kubectl":
+    i += 1
+
+    interactive = compose
+    detached = False
+    stdin_flag = "--stdin" if kubectl else "--interactive"
+    if kubectl:
         values = {"-n", "--namespace", "-c", "--container", "--context", "--kubeconfig"}
     else:
         values = {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file",
                   "--detach-keys"}
-    i = start
+        if compose:
+            values.add("--index")
     have_target = False
     while i < len(words):
         arg = words[i].text
@@ -1454,19 +1470,40 @@ def _exec_command(exe_name, words):
             i += 1 if have_target else 2
             break
         if arg.startswith("-"):
-            # Only recognise boolean clusters, never an "i" in -uadmin.
             flag, sep, value = arg.partition("=")
-            if flag == stdin_flag or (re.fullmatch(r"-[it]+", flag) and "i" in flag):
-                forward = not sep or value.lower() in ("1", "t", "true")
-            i += 2 if arg in values else 1
+            enabled = not sep or value.lower() in ("1", "t", "true")
+            i += 1
+            if flag.startswith("--"):
+                if flag == stdin_flag:
+                    interactive = enabled
+                elif not kubectl and flag == "--detach":
+                    detached = enabled
+                elif flag in values and not sep:
+                    i += 1
+                continue
+
+            # Only the last boolean takes an explicit value (-it=false).
+            # A value option consumes the suffix (-iuroot) or the next word.
+            for pos, short in enumerate(flag[1:], 1):
+                last = pos == len(flag) - 1
+                if "-" + short in values:
+                    if last and not sep:
+                        i += 1
+                    break
+                if short == "i":
+                    interactive = not last or enabled
+                elif not kubectl and short == "d":
+                    detached = not last or enabled
+                elif short not in ("qt" if kubectl else "tT"):
+                    break
         elif have_target:
             break
         else:
             have_target = True
             i += 1
-            if exe_name != "kubectl":
+            if not kubectl:
                 break
-    return words[i:], forward
+    return words[i:], interactive and not detached
 
 
 def analyze_words(words, dialect, depth=0, stdin=None):
@@ -1559,7 +1596,7 @@ def analyze_words(words, dialect, depth=0, stdin=None):
             reasons.extend(_sql_reasons_in_text(stmt))
 
     # Container/remote wrappers: `docker exec <c> ...`, `kubectl exec <c> -- ...`
-    if exe_name in ("docker", "podman", "kubectl", "helm"):
+    if exe_name in ("docker", "docker-compose", "podman", "kubectl", "helm"):
         inner, forward = _exec_command(exe_name, rest)
         if inner:
             for reason in analyze_words(inner, dialect, depth + 1, stdin if forward else None):
