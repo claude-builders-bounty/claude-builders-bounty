@@ -1,57 +1,41 @@
 #!/usr/bin/env bash
-# Bootstraps a greenfield Next.js 15 + SQLite SaaS project that follows
-# templates/nextjs-sqlite-claude-md/CLAUDE.md, then verifies it.
-#
-# Usage: ./bootstrap.sh <project-name> [target-dir]
 set -euo pipefail
 
-PROJECT_NAME="${1:?usage: ./bootstrap.sh <project-name> [target-dir]}"
-TARGET_DIR="${2:-.}"
-TEMPLATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REF_DIR="$TEMPLATE_DIR/reference"
-PROJECT_DIR="$TARGET_DIR/$PROJECT_NAME"
+name="${1:?usage: ./bootstrap.sh <project-name> [target-dir]}"
+[[ $name =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Invalid project name" >&2; exit 1; }
+target="$(cd -- "${2:-.}" && pwd -P)"
+template="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+project="$target/$name"
+if [[ -e "$project" || -L "$project" ]]; then
+  echo "Target already exists: $project" >&2
+  exit 1
+fi
+if [[ -n ${DATABASE_PATH:-} || ${NODE_ENV:-development} != development ]]; then
+  echo "Use a clean development shell without DATABASE_PATH" >&2
+  exit 1
+fi
+node -e "process.exit(process.versions.node.split('.')[0] === '24' ? 0 : 1)" ||
+  { echo "Node 24.x required" >&2; exit 1; }
 
-echo "==> 1/6 create-next-app@15 ($PROJECT_NAME)"
-(cd "$TARGET_DIR" && npx --yes create-next-app@15 "$PROJECT_NAME" \
-  --typescript --tailwind --eslint --app --no-src-dir --import-alias "@/*" --use-npm --yes)
+cd -- "$target"
+npx --yes create-next-app@15 "$name" --typescript --tailwind --eslint --app \
+  --no-src-dir --import-alias "@/*" --use-npm --yes --disable-git
+cd -- "$project"
+npm install better-sqlite3@13 zod@4 @next/env@15
+npm install -D vitest@5 @types/better-sqlite3@9 @types/node@24
 
-cd "$PROJECT_DIR"
+cp "$template/CLAUDE.md" .
+for folder in lib scripts migrations tests; do
+  cp -R "$template/reference/$folder" .
+done
+npm pkg set "type=module" "engines.node=24.x" "scripts.db:migrate=node scripts/migrate.mjs" \
+  "scripts.db:seed=node scripts/seed.mjs" "scripts.typecheck=tsc --noEmit" \
+  "scripts.test=vitest run" "scripts.test:watch=vitest"
+printf '\n# SQLite data and sidecars\ndata/\n*.db\n*.db-*\n' >> .gitignore
 
-echo "==> 2/6 install runtime + test dependencies"
-npm install better-sqlite3 zod
-npm install -D vitest @types/better-sqlite3 "@types/node@^22"
-
-echo "==> 3/6 copy reference implementation + CLAUDE.md"
-cp "$TEMPLATE_DIR/CLAUDE.md" CLAUDE.md
-mkdir -p lib/db/queries scripts migrations tests
-cp "$REF_DIR/lib/db/index.ts" lib/db/index.ts
-cp "$REF_DIR/lib/env.ts" lib/env.ts
-cp "$REF_DIR/lib/queries/projects.ts" lib/queries/projects.ts
-cp "$REF_DIR/scripts/migrate.mjs" scripts/migrate.mjs
-cp "$REF_DIR/scripts/migrate.d.mts" scripts/migrate.d.mts
-cp "$REF_DIR/scripts/seed.mjs" scripts/seed.mjs
-cp "$REF_DIR/migrations/0001_init.sql" migrations/0001_init.sql
-cp "$REF_DIR/tests/migrate.test.ts" tests/migrate.test.ts
-
-echo "==> 4/6 wire npm scripts + .gitignore"
-npm pkg set "scripts.db:migrate"="node scripts/migrate.mjs"
-npm pkg set "scripts.db:reset"="node scripts/migrate.mjs --reset"
-npm pkg set "scripts.db:seed"="node scripts/seed.mjs"
-npm pkg set "scripts.typecheck"="tsc --noEmit"
-npm pkg set "scripts.test"="vitest run"
-npm pkg set "scripts.test:watch"="vitest"
-printf '\n# SQLite database (state, not code)\ndata/\n' >> .gitignore
-
-echo "==> 5/6 migrate a fresh database"
 npm run db:migrate
-npm run db:seed
-
-echo "==> 6/6 verify: typecheck + tests"
+npm run db:seed "--" --demo
 npm run typecheck
 npm test
 
-echo
-echo "Done. Next steps:"
-echo "  cd $PROJECT_NAME"
-echo "  npm run dev        # http://localhost:3000"
-echo "  claude             # CLAUDE.md is loaded automatically"
+printf 'cd -- %q\nnpm run dev\n' "$project"

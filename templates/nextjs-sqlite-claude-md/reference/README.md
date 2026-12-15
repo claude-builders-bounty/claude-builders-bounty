@@ -1,71 +1,61 @@
-# Reference implementation — Next.js 15 + SQLite SaaS
+# Reference files
 
-This folder contains the small set of files every project following
-[`CLAUDE.md`](../CLAUDE.md) needs on day one. They are **production-usable
-as-is**: copy them into a greenfield project and the documented dev
-commands work immediately.
+The [bootstrap scripts](../README.md) copy these directories intact into a
+new Next.js 15 App Router project (TypeScript, Tailwind, ESLint, no `src/`).
+For manual setup on Node 24.x copy `../CLAUDE.md` to the app root and
+preserve the following paths.
 
-## What to copy, and where
+| Path in reference and app | Purpose |
+| --- | --- |
+| `lib/env.ts` | Zod validation and absolute DB path |
+| `lib/db/index.ts` | Server connection, requires a migrated file |
+| `lib/db/queries/projects.ts` | Queries bound to the current verified session |
+| `scripts/cli-env.mjs` | Next env loading for Node scripts |
+| `scripts/migrate.mjs` and `scripts/migrate.d.mts` | Migration runner and its TypeScript declaration |
+| `scripts/seed.mjs` | Atomic local demo seed |
+| `migrations/0001_init.sql` | User and project tables |
+| `tests/migrate.test.ts` | Real SQL and query integration tests |
 
-| Source (this folder)         | Destination in your project | Purpose |
-| ---------------------------- | --------------------------- | ------- |
-| `../CLAUDE.md`               | `CLAUDE.md` (project root)  | Conventions Claude Code reads every session |
-| `lib/db/index.ts`            | `lib/db/index.ts`           | Singleton better-sqlite3 connection (§6) |
-| `lib/env.ts`                 | `lib/env.ts`                | Zod-validated env, fails fast at boot (§9) |
-| `lib/queries/projects.ts`    | `lib/queries/projects.ts`   | Example query module — adapt or delete (§6) |
-| `scripts/migrate.mjs`        | `scripts/migrate.mjs`       | Migration runner (§5) |
-| `scripts/migrate.d.mts`      | `scripts/migrate.d.mts`     | Types for the runner, so `typecheck` passes |
-| `scripts/seed.mjs`           | `scripts/seed.mjs`          | Idempotent dev seed |
-| `migrations/0001_init.sql`   | `migrations/0001_init.sql`  | Example base schema — replace with your own |
-| `tests/migrate.test.ts`      | `tests/migrate.test.ts`     | Proves the runner works on `:memory:` (§10) |
+## Manual setup
 
-## Dependencies
+From the app root, install the runtime and development dependencies:
 
-```bash
-npm i better-sqlite3 zod
-npm i -D vitest @types/better-sqlite3 "@types/node@^22"
+```sh
+npm install better-sqlite3@13 zod@4 "@next/env@15"
+npm install -D vitest@5 "@types/better-sqlite3@9" "@types/node@24"
 ```
 
-## package.json scripts to add
+Merge these entries into `package.json`, retaining the scaffold's existing scripts:
 
 ```json
 {
-  "db:migrate": "node scripts/migrate.mjs",
-  "db:reset": "node scripts/migrate.mjs --reset",
-  "db:seed": "node scripts/seed.mjs",
-  "typecheck": "tsc --noEmit",
-  "test": "vitest run",
-  "test:watch": "vitest"
+  "type": "module",
+  "engines": { "node": "24.x" },
+  "scripts": {
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:seed": "node scripts/seed.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  }
 }
 ```
 
-`@types/node@^22` is required because Vitest 5 peers on Node types >= 22 while
-`create-next-app` still ships `@types/node@20` — without the bump, `npm i`
-fails with ERESOLVE.
+Ignore `data/`, `*.db`, `*.db-*` and any other local DB location in Git.
+Run `npm run db:migrate`, optionally `npm run db:seed "--" --demo`,
+then `npm run typecheck`, `npm test`, `npm run lint` and `npm run build`.
+Quoting the separator preserves it when using npm.ps1.
 
-Also add `data/` (or your `DATABASE_PATH` directory) to `.gitignore`:
-the DB is state, code is repo (CLAUDE.md §11).
+## Operating boundaries
 
-## One-command bootstrap
-
-`bootstrap.ps1` (Windows) and `bootstrap.sh` (macOS/Linux) do all of the
-above automatically: they run `create-next-app@15`, install the deps, copy
-every file, wire the scripts, then run `db:migrate`, `typecheck` and the
-test suite so you see green immediately.
-
-```powershell
-.\bootstrap.ps1 -ProjectName my-saas -TargetDir .
-```
-
-```bash
-./bootstrap.sh my-saas
-```
-
-## Design notes
-
-- `migrate.mjs` is plain ESM JavaScript (no build step): `node scripts/migrate.mjs`
-  just works, in CI and locally. `migrate.d.mts` gives TypeScript the types.
-- It exports `applyMigrations(db, dir)` so tests run the **real** SQL against
-  `:memory:` — a broken migration fails the suite, not the next deploy.
-- `0001_init.sql` is a minimal SaaS-shaped example (users, projects). Replace
-  it with your domain; the conventions in CLAUDE.md §5 are what matter.
+- Run from the app root. CLI commands use `@next/env` and Node 24's
+  TypeScript support to import the same `lib/env.ts` as the app.
+  Development is the CLI default. Set `NODE_ENV=production` explicitly
+  for production migrations to select the same env files as Next.
+- The demo seed only runs in development with `--demo` against an existing
+  regular file directly under `data/` named with letters, digits, underscores
+  or hyphens and the `.db` extension. Repeat runs leave existing IDs alone.
+  There is no reset command. Use temporary databases for migration checks.
+- `projectsForSession` expects a verified server session from your auth layer.
+  It scopes SQL to that user and does not authenticate the caller. Never
+  construct its session argument from request data.

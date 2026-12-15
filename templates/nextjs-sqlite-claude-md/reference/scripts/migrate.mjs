@@ -1,86 +1,53 @@
-#!/usr/bin/env node
-/**
- * Migration runner (CLAUDE.md §5).
- *
- * - Applies every `migrations/NNNN_*.sql` file not yet recorded in
- *   `_migrations`, in lexicographic (= numeric) order.
- * - Each file runs inside one transaction: no half-applied schema.
- * - Exports `applyMigrations(db, migrationsDir)` so tests can run the real
- *   SQL against an in-memory database.
- *
- * Usage:  node scripts/migrate.mjs [--db <path>] [--reset]
- *         --reset deletes the DB file first (dev convenience; npm run db:reset)
- * Env:    DATABASE_PATH (default ./data/app.db)
- */
-import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { loadCliEnv } from "./cli-env.mjs";
 
-const root = dirname(dirname(fileURLToPath(import.meta.url)));
+export function applyMigrations(db, dir = join(process.cwd(), "migrations")) {
+  const files = readdirSync(dir).filter((name) => /\.sql$/i.test(name)).sort();
+  for (const [i, name] of files.entries()) {
+    if (!/^\d{4}_[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.sql$/.test(name)) {
+      throw new Error(`Invalid migration name: ${name}`);
+    }
+    if (files[i - 1]?.slice(0, 4) === name.slice(0, 4)) {
+      throw new Error(`Duplicate migration number: ${name}`);
+    }
+  }
 
-export function applyMigrations(db, migrationsDir = join(root, "migrations")) {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
+  db.exec(`CREATE TABLE IF NOT EXISTS _migrations (
+    name TEXT PRIMARY KEY NOT NULL,
+    applied_at TEXT NOT NULL
+  )`);
 
-  db.exec(
-    `CREATE TABLE IF NOT EXISTS _migrations (
-       name TEXT PRIMARY KEY,
-       applied_at TEXT NOT NULL
-     )`,
-  );
+  const applied = db.prepare("SELECT 1 FROM _migrations WHERE name = ?");
+  const record = db.prepare("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)");
+  const apply = db.transaction((name, sql) => {
+    // The IMMEDIATE write lock must cover the check as well as both writes.
+    if (applied.get(name)) return 0;
+    db.exec(sql);
+    record.run(name, new Date().toISOString());
+    return 1;
+  });
 
-  const applied = new Set(
-    db.prepare("SELECT name FROM _migrations").all().map((row) => row.name),
-  );
-
-  const pending = readdirSync(migrationsDir)
-    .filter((name) => name.endsWith(".sql"))
-    .sort();
-
-  let ran = 0;
-  for (const name of pending) {
-    if (applied.has(name)) continue;
-    const sql = readFileSync(join(migrationsDir, name), "utf8");
-    const runInTransaction = db.transaction(() => {
-      db.exec(sql);
-      db.prepare("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)").run(
-        name,
-        new Date().toISOString(),
-      );
-    });
-    runInTransaction();
-    ran += 1;
-    console.log(`applied ${name}`);
+  let count = 0;
+  for (const name of files) {
+    const sql = readFileSync(join(dir, name), "utf8");
+    count += apply.immediate(name, sql);
   }
-  if (ran === 0) console.log("already up to date");
-  return ran;
+  return count;
 }
 
-function main() {
-  const argIndex = process.argv.indexOf("--db");
-  const dbPath =
-    (argIndex !== -1 && process.argv[argIndex + 1]) ||
-    process.env.DATABASE_PATH ||
-    join(root, "data", "app.db");
-
-  if (process.argv.includes("--reset")) {
-    rmSync(dbPath, { force: true });
-    rmSync(dbPath + "-wal", { force: true });
-    rmSync(dbPath + "-shm", { force: true });
-    console.log("reset: removed " + dbPath);
-  }
-
-  mkdirSync(dirname(dbPath), { recursive: true });
-  const db = new Database(dbPath);
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (process.argv.length !== 2) throw new Error("db:migrate accepts no flags. Reset is disabled.");
+  const { DATABASE_PATH } = await loadCliEnv();
+  mkdirSync(dirname(DATABASE_PATH), { recursive: true });
+  const db = new Database(DATABASE_PATH, { timeout: 5000 });
   try {
-    applyMigrations(db);
+    console.log(`Applied ${applyMigrations(db)} migration(s)`);
   } finally {
     db.close();
   }
-}
-
-const invokedPath = process.argv[1] ? fileURLToPath(import.meta.url) : null;
-if (process.argv[1] && invokedPath === process.argv[1].normalize()) {
-  main();
 }

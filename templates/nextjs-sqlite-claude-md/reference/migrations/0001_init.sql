@@ -1,17 +1,14 @@
--- 0001_init.sql — base schema.
--- Additive by default (CLAUDE.md §5): never edit a merged migration.
-
 CREATE TABLE users (
-  id         TEXT PRIMARY KEY,          -- crypto.randomUUID() (§5)
+  id         TEXT PRIMARY KEY NOT NULL,
   email      TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL              -- ISO-8601 UTC TEXT (§5)
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE projects (
-  id          TEXT PRIMARY KEY,
-  name        TEXT NOT NULL,
-  owner_email TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
-  created_at  TEXT NOT NULL
+  id         TEXT PRIMARY KEY NOT NULL,
+  name       TEXT NOT NULL,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_projects_owner_email ON projects (owner_email);
+CREATE INDEX idx_projects_user_id ON projects (user_id);
