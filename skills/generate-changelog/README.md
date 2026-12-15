@@ -50,13 +50,26 @@ next level-two heading or the end of the file. In the last section, the
 first link definition such as `[1.2]: URL` and everything after it are kept.
 The first line sets LF or CRLF for the merged file.
 
-Use top-level `##` headings with up to three leading spaces and spaces or
-tabs before the title. The line parser ignores headings and link definitions
-inside top-level code fences made of backticks or tildes. It does not parse
-nested Markdown containers or HTML. Missing headers, duplicate matches,
-unclosed fences and possible Setext headings stop the merge. A line of
-hyphens or equals signs immediately below text can look like a Setext
-underline. Leave a blank line before a horizontal rule.
+For reliable updates, put `##` at the start of the line. Spaces or tabs
+can separate it from the title. Headings indented by up to three spaces
+still mark section boundaries. After a list, a matching heading indented
+by two or three spaces might belong to a list item, even after a blank
+line. Move the heading to the left margin if it starts a release.
+
+**The script refuses structurally ambiguous updates.** It exits with
+status 1 and leaves the original file untouched. Use `--stdout` to get
+the draft for a manual update. The line parser ignores examples inside
+top-level backtick or tilde fences. It cannot fully parse nested Markdown
+or HTML. These patterns can stop a merge even in valid documents.
+
+- Code fences on list markers or possible list continuations, unclosed
+  fences, and matching headings that may be inside lists.
+- Multiline HTML comments and possible multiline link labels. Single-line
+  reference labels may contain escaped brackets such as `[pkg\]]: /docs`.
+- Possible Setext headings. Leave a blank line before a horizontal rule
+  made of hyphens so it cannot be mistaken for an underline.
+
+A missing `# Changelog` header or multiple matches also stop the update.
 
 `--force` replaces the **entire file**. Directories, symlinks and other
 non-regular targets are rejected even with `--force`. The script writes a

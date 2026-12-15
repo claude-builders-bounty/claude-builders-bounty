@@ -341,6 +341,11 @@ merge_changelog() {
     function matches(text, label) {
       return text == label || index(text, label " - ") == 1
     }
+    function refuse(reason, number) {
+      print "changelog.sh: " reason " at line " number > "/dev/stderr"
+      failed = 1
+      exit 1
+    }
     FILENAME == "-" { draft[++size] = $0; next }
     {
       if (sub(/\r$/, "") && FNR == 1) cr = "\r"
@@ -353,36 +358,68 @@ merge_changelog() {
         if (index(line, fence) == 1 && line ~ /^(`+|~+)[ \t]*$/) fence = ""
         next
       }
+      # A list fence can end implicitly with its item. Its closing marker
+      # must never open a top-level fence that hides the next release.
+      if (line ~ /^([-+*]|[0-9]+[.)])([ \t]|$)/) {
+        possible_list = 1
+        if (line ~ /^(([-+*]|[0-9]+[.)])[ \t]+)+(```|~~~)/)
+          refuse("code fence in a list", FNR)
+      }
+      nested = possible_list && /^  /
       if (match(line, /^(```+|~~~+)/)) {
         marker = substr(line, 1, RLENGTH)
         if (substr(marker, 1, 1) == "~" || !index(substr(line, RLENGTH + 1), "`")) {
+          if (nested) refuse("possible list continuation fence", FNR)
           fence = marker
+          opened = FNR
           next
         }
       }
-      if (!header && $0 == "# Changelog") header = FNR
+      # A multiline comment could contain a template with apparent headings.
+      comment = line
+      gsub(/\\./, "_", comment)
+      if (sub(/^.*<!--/, "", comment) && !index(comment, "-->"))
+        refuse("multiline HTML comment", FNR)
+      if (!header && $0 == "# Changelog") {
+        header = FNR
+        possible_list = 0
+      }
       if (!header) next
       # An underline could start another release. Never discard it as notes.
       if (FNR > header + 1 && line ~ /^(=+|-+)[ \t]*$/ && lines[FNR - 1] ~ /[^ \t]/)
-        ambiguous = 1
+        refuse("possible Setext underline", FNR)
       if (line ~ /^##([ \t]|$)/) {
         sub(/^##[ \t]+/, "## ", line)
+        # Indented headings protect later notes, but cannot authorize
+        # replacement inside a possible list, even after a blank line.
+        if (!nested) possible_list = 0
         if (!first) first = FNR
         if (start && !stop) stop = FNR
         refs = 0
         version = ENVIRON["VERSION"]
         if (matches(line, "## " version) || matches(line, "## [" version "]")) {
-          if (start) { duplicate = 1; next }
+          if (nested) refuse("version heading may be inside a list", FNR)
+          if (start) refuse("duplicate version heading", FNR)
           start = FNR
           if (matches(line, "## [" version "]"))
             draft[1] = "## [" version "]" substr(draft[1], length(version) + 4)
         }
       }
       # Keep the reference block after the last release, including titles.
-      if (!refs && line ~ /^\[[^]]+\]:/) refs = FNR
+      if (!refs && line ~ /^\[/) {
+        label = line
+        gsub(/\\./, "_", label)
+        if (!index(label, "]")) refuse("possible multiline link label", FNR)
+        if (label ~ /^\[[^]]+\]:/) refs = FNR
+      }
     }
     END {
-      if (!header || duplicate || ambiguous || fence != "") exit 1
+      if (failed) exit 1
+      if (fence != "") refuse("unclosed code fence", opened)
+      if (!header) {
+        print "changelog.sh: missing # Changelog header" > "/dev/stderr"
+        exit 1
+      }
       ORS = cr "\n"
       end = FNR + 1
       if (!refs) refs = end
@@ -403,7 +440,7 @@ if [ ! -f "$OUT_FILE" ] || [ "$FORCE" -eq 1 ]; then
   printf '# Changelog\n\n%s\n' "$section" > "$tmp_file"
 else
   merge_changelog > "$tmp_file" \
-    || die "refusing to overwrite '$OUT_FILE': check '# Changelog', duplicate headings, Setext underlines, unclosed code fences and file access"
+    || die "refusing to overwrite '$OUT_FILE': use --stdout to review the draft"
 fi
 
 if [ -f "$OUT_FILE" ]; then

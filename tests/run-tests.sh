@@ -454,21 +454,140 @@ MD
 run_cl "$R"
 check "only a matching fence closes code and real references survive" "$([ "$RC" -eq 0 ] && grep -q 'release patch' "$file" && grep -q '^\[real\]: keep$' "$file" && ! grep -Eq 'fake|Draft|```' "$file"; echo $?)"
 
+# Every refusal must leave the entire file intact and allow a standalone draft.
+check_refusal() {
+  local name="$1" reason="$2"
+  shift 2
+  cp "$file" "$R/first"
+  run_cl "$R" "$@"
+  if [ "$RC" -eq 1 ] && contains "$OUT" 'refusing to overwrite' &&
+     contains "$OUT" "$reason" && cmp -s "$file" "$R/first" &&
+     ! compgen -G "$file.tmp.*" >/dev/null; then
+    run_cl "$R" --stdout "$@"
+    if [ "$RC" -eq 0 ] && contains "$OUT" 'release patch' && cmp -s "$file" "$R/first"; then
+      ok "$name"
+      return
+    fi
+  fi
+  bad "$name"
+}
+
 for heading in '  ## [1.0]' $'##\t[1.0]' '   ##   [1.0]'; do
   printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$heading" > "$file"
+  cp "$file" "$R/original"
   tail -n 5 "$file" > "$R/history"
   run_cl "$R"
   check "keep release starting with $heading" "$([ "$RC" -eq 0 ] && ! grep -q Draft "$file" && tail -n 5 "$file" | cmp -s - "$R/history"; echo $?)"
+  cp "$file" "$R/first"
+  run_cl "$R"
+  check "stable update before $heading" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+  if [[ "$heading" == '  '* ]]; then
+    # After generation this heading could belong to the new bullet list.
+    check_refusal "refuse $heading after generated list" 'list' --version 1.0
+    cp "$R/original" "$file"
+  fi
   run_cl "$R" --version 1.0
   check "replace $heading in place" "$([ "$RC" -eq 0 ] && grep -q '^## \[1.0\] - ' "$file" && ! grep -q 'REAL NOTES' "$file" && grep -q '^Old$' "$file"; echo $?)"
 done
 
-for boundary in $'[1.0]\n-----' $'[1.0]\n  ===' '~~~md'; do
+for boundary in $'[1.0]\n-----' $'[1.0]\n  ===' $'1.2\n---' $'- Fixed an issue\n---'; do
   printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$boundary" > "$file"
-  cp "$file" "$R/first"
-  run_cl "$R"
-  check "refuse ambiguous boundary without edits (${boundary##*$'\n'})" "$([ "$RC" -eq 1 ] && contains "$OUT" 'refusing to overwrite' && cmp -s "$file" "$R/first"; echo $?)"
+  check_refusal "refuse possible Setext after ${boundary%%$'\n'*}" 'Setext underline at line 7'
 done
+printf '# Changelog\n\n## Unreleased\nDraft\n\n~~~md\nREAL NOTES\n\n## 0.9\nOld\n' > "$file"
+check_refusal "refuse unclosed fence" 'unclosed code fence'
+
+# Two list closers can look like a balanced top-level block hiding a release.
+for marker in '~~~md' '~~~' '```md'; do
+  cat > "$file" <<MD
+# Changelog
+
+## Unreleased
+Draft
+
+- $marker
+  foo
+  ${marker%md}
+
+## 1.0
+REAL NOTES
+
+- $marker
+  foo
+  ${marker%md}
+
+## 0.9
+Old
+MD
+  check_refusal "refuse paired list fences ($marker)" 'list'
+done
+printf '# Changelog\n\n## Unreleased\n1) ```md\n   x\n   ```\n## 1.0\nOld\n' > "$file"
+check_refusal "refuse ordered list fence" 'list'
+printf '# Changelog\n\n## Unreleased\n* Example\n  ~~~\n## 1.0\nOld\n~~~\n' > "$file"
+check_refusal "refuse possible list continuation fence" 'list'
+
+for indent in '  ' '   '; do
+  cat > "$file" <<MD
+# Changelog
+
+## 1.0
+- Migration
+${indent}## Unreleased
+  Example
+
+REAL NOTES OF 1.0
+
+## 0.9
+Old
+MD
+  check_refusal "refuse nested target (${#indent} spaces)" 'list'
+done
+printf '# Changelog\n\n## 1.0\n1. Migration\n\n   ##\t[Unreleased] - old\n\nREAL NOTES\n' > "$file"
+check_refusal "blank line does not end a possible list" 'list'
+
+cat > "$file" <<'MD'
+# Changelog
+
+## 1.0
+
+<!--
+## Unreleased
+placeholder
+-->
+
+REAL NOTES
+
+## 0.9
+Old
+MD
+check_refusal "refuse headings in HTML comments" 'HTML comment'
+printf '# Changelog\n\n<!-- note -->\n\n## Unreleased\nDraft\n\n~~~md\n<!--\n## Unreleased\n~~~\n\n## 1.0\nOld\n' > "$file"
+run_cl "$R"
+check "allow single-line comments and fenced HTML examples" "$([ "$RC" -eq 0 ] && grep -q '^<!-- note -->$' "$file" && ! grep -q Draft "$file" && grep -q '^Old$' "$file"; echo $?)"
+
+cat > "$R/intro" <<'MD'
+# Changelog
+
+Check [docs][pkg\]]
+
+MD
+cat > "$R/links" <<'MD'
+[pkg\]]: /REAL
+
+[ok]: /other
+MD
+cat "$R/intro" > "$file"
+printf '## Unreleased\nDraft\n\n' >> "$file"
+cat "$R/links" >> "$file"
+run_cl "$R"
+check "preserve preamble and escaped reference block" "$([ "$RC" -eq 0 ] && ! grep -q Draft "$file" && head -n 4 "$file" | cmp -s - "$R/intro" && tail -n 3 "$file" | cmp -s - "$R/links"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R"
+check "escaped reference round trip" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+printf '# Changelog\n\n## Unreleased\nDraft\n\n[two\nlines]: /REAL\n\n[ok]: /other\n' > "$file"
+check_refusal "refuse multiline reference label" 'link label'
+
+cp "$file" "$R/first"
 run_cl "$R" --version '  ' --force
 check "blank version rejected before writing" "$([ "$RC" -eq 1 ] && contains "$OUT" 'needs a value' && cmp -s "$file" "$R/first"; echo $?)"
 

@@ -63,12 +63,18 @@ manual edits. It recognizes `## Unreleased`, `## [Unreleased]` and the same
 forms for a supplied version. Any suffix starting with ` - ` is allowed.
 The section ends at the next level-two heading or end of file. A final
 block from the first `[label]: URL` definition in the last section is kept.
-Top-level `##` headings may have up to three leading spaces and spaces or
-tabs before the title. Headings and references inside top-level backtick
-or tilde code fences are ignored.
+Use `##` at the left margin with spaces or tabs before the title.
+Headings indented by up to three spaces still mark section boundaries.
+Headings and references inside top-level backtick or tilde fences are
+ignored.
 
-Missing headers, duplicate matches, possible Setext headings and unclosed
-code fences stop a merge. Use `--force` only
+**Structurally ambiguous updates are refused** with exit status 1 and
+the original file intact. The line parser cannot fully parse nested
+Markdown or HTML. It stops on suspected list fences, matching headings
+that may belong to a list, multiline HTML comments, possible multiline
+link labels, unclosed fences and possible Setext underlines. A missing
+header or duplicate match also stops the merge. Show the diagnostic
+and offer the `--stdout` draft for manual integration. Use `--force` only
 when the user explicitly wants to replace the entire file. Symlinks and
 other non-regular targets are rejected. The script renames a temporary
 file into place after generation succeeds. Custom Windows file ACLs can
