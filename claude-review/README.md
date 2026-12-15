@@ -4,10 +4,13 @@ AI code review for GitHub pull requests, from the CLI (or a GitHub Action).
 
 `claude-review` takes a pull request URL, fetches the PR metadata and diff
 from the GitHub REST API, builds a review prompt, and asks Claude to answer
-with a **strict JSON structure**: 2-3 summary sentences, a risk list, a
-suggestion list and an enumerated confidence score. Python validates that
-structure and renders the final Markdown comment, so the required format is
-guaranteed by the tool itself:
+with a **strict JSON structure** containing a summary, risks, suggestions
+and a confidence score. The CLI enforces two or three non-empty summary
+entries and checks sentence punctuation using a documented technical-token
+convention. Sentence boundaries are validated syntactically, so linguistic
+ambiguities may remain.
+
+Python renders the validated review as Markdown.
 
 ```markdown
 ## Summary of changes
@@ -32,11 +35,12 @@ between explicit BEGIN/END markers and is labelled untrusted.
 Each summary entry ends with one ASCII period, question mark or exclamation
 mark. Use single backticks around technical names in running text, as in
 `` Use `pkg.Class` for lookups. `` A span holds one technical token without
-spaces. The validator also accepts bare paths, versions, method calls,
-HTTP(S) URLs with queries and sentence-final dotted names such as
-`Fixes app.js.` This convention disambiguates internal dots from joined
-sentences. The renderer escapes Markdown delimiters in plain text to keep
-indexed calls and underscores visible.
+spaces, such as `.github/workflows/test.yml` or `self.clear(cookie.domain)`.
+Separate spans with spaces and keep backticks out of URLs. The validator
+also accepts bare paths, versions, method calls, HTTP(S) URLs with queries
+and sentence-final dotted names such as `Fixes app.js.` The renderer
+escapes Markdown delimiters in plain text and uses explicit autolinks for
+HTTP(S) URLs so escaping does not change their destinations.
 
 Submission for [issue #4](https://github.com/claude-builders-bounty/claude-builders-bounty/issues/4) (claude-builders-bounty).
 
@@ -119,7 +123,7 @@ strings and fragments are ignored):
 | `--backend {auto,claude,api}` | Force the LLM backend (default: `auto` detection). |
 | `--model MODEL` | Model for the API backend (default `claude-sonnet-5-5`; the previous `claude-sonnet-4-5` was retired on 2026-11-30) or for the Claude CLI. |
 | `--dry-run` | Print the constructed prompt and exit; calls no LLM. Useful to inspect what the model will see. |
-| `--post` | Post the review as a comment on the PR (needs `gh auth` or `GITHUB_TOKEN`). Idempotent: a previous `claude-review` comment is updated, not duplicated. |
+| `--post` | Post the review as a comment on the PR (needs `gh auth` or `GITHUB_TOKEN`). Updates a matching previous `claude-review` comment when found. |
 | `--header TEXT` | Header line prepended when posting with `--post`. |
 | `--output PATH` | Also write the review to a file. |
 | `--max-chars N` | Global diff budget in characters (positive integer, default 150000). |
@@ -131,7 +135,14 @@ strings and fragments are ignored):
 With `--post`, the CLI matches the review marker and the comment author's
 login. For user tokens it obtains the login from `GET /user`. It searches
 pages of 100 comments until it finds the review or reaches the end. If
-either lookup fails (including HTTP 403), posting stops with exit code 3.
+either lookup fails, a page repeats comment IDs, or a malformed comment
+prevents identification, posting stops with exit code 3.
+
+The CLI sends at most one creation request per run. If the connection
+drops, GitHub may already have created the comment. Check the PR before
+rerunning the CLI. A new run searches again before writing. Avoid running
+`--post` concurrently on the same PR because the lookup and creation are
+separate requests.
 
 For installation tokens, set `CLAUDE_REVIEW_BOT_LOGIN` in trusted configuration
 to the bot login that owns the token. This skips `GET /user`. The included

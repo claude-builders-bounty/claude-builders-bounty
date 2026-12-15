@@ -46,6 +46,7 @@ extra text, duplicate keys, `NaN` or infinities.
 - Use single backticks around technical tokens such as `pkg.Class`,
   `handlers[index]()` or `__iter__` in any field except confidence. Each
   span must be one identifier, path, version or call without spaces.
+  Separate adjacent spans with spaces and keep backticks out of URLs.
 - In the summary, put sentence punctuation outside backticks. Use no other
   sentence punctuation or abbreviations. Bare HTTP(S) URLs with queries,
   paths, versions and method calls are allowed. A bare dotted name like
@@ -85,5 +86,4 @@ with EXACTLY these sections, in this order:
 - Large diffs: prioritise the files with the most changes; say explicitly
   when part of the diff was not reviewed.
 - Never post comments or push anything unless the caller explicitly asks for
-  it; the CLI owns posting (it is idempotent: it updates its own previous
-  comment).
+  it. The CLI updates its own previous comment when it finds one.

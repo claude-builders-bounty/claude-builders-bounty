@@ -504,6 +504,15 @@ class TestApiLayer(unittest.TestCase):
         self.assertEqual(result, {"ok": True})
         self.assertEqual(fake.call_count, 2)
 
+    def test_post_is_single_attempt_even_on_rate_limit(self):
+        with mock.patch.object(mod, "github_token", return_value="token"), \
+             mock.patch("time.sleep") as sleep, \
+             mock.patch.object(mod.urllib.request, "urlopen", side_effect=http_error(429)) as send:
+            with self.assertRaisesRegex(mod.FetchError, "HTTP 429"):
+                mod.api_post_json("https://api.github.com/x", {"body": "test"})
+            send.assert_called_once()
+            sleep.assert_not_called()
+
     def test_http_403_raises_without_retry(self):
         with mock.patch.object(mod, "github_token", return_value=None), \
              mock.patch("time.sleep"), \
@@ -536,11 +545,16 @@ class TestPosting(unittest.TestCase):
         self.assertTrue(sent.startswith(mod.COMMENT_MARKER))
         patch.assert_not_called()
 
+    @staticmethod
+    def comment_pages(count):
+        return [[{"id": page * 100 + i, "body": "unrelated", "user": {"login": "other"}}
+                 for i in range(1, 101)] for page in range(count)]
+
     def test_post_then_update_after_one_thousand_comments(self):
-        full = [{"body": "unrelated"}] * 100
+        full = self.comment_pages(10)
         existing = {"id": 1001, "body": mod.COMMENT_MARKER + "\r\nfirst",
                     "user": {"login": "bot"}}
-        pages = [full] * 10 + [[]] + [full] * 10 + [[existing]]
+        pages = full + [[]] + full + [[existing]]
         with mock.patch.object(mod, "authenticated_login", return_value="bot"), \
              mock.patch.object(mod, "api_get_json", side_effect=pages) as get, \
              mock.patch.object(mod, "api_post_json", return_value={}) as post, \
@@ -556,10 +570,39 @@ class TestPosting(unittest.TestCase):
     def test_incomplete_comment_scan_never_posts(self):
         with mock.patch.object(mod, "authenticated_login", return_value="bot"), \
              mock.patch.object(mod, "api_get_json",
-                               side_effect=[[{}] * 100] * 10 + [mod.FetchError("403")]), \
+                               side_effect=self.comment_pages(10) + [mod.FetchError("403")]), \
              mock.patch.object(mod, "api_post_json") as post, self.assertRaises(mod.FetchError):
             mod.post_review_comment("o", "r", 1, "body")
         post.assert_not_called()
+
+    def test_repeated_or_malformed_pages_stop_before_any_write(self):
+        first, second = self.comment_pages(2)
+        review = {"body": mod.COMMENT_MARKER, "user": {"login": "bot"}}
+        bad_pages = [first, first[::-1], [first[-1]], [None], {}, [dict(review)],
+                     [dict(review, id=201), None], [dict(review, id=201), first[0]],
+                     [dict(review, id=True)], [dict(review, id=0)], [dict(review, id="42")],
+                     [dict(review, id=201, body=None)], [dict(review, id=201, user=None)],
+                     [dict(review, id=201, user={})], [dict(review, id=201, user="bot")]]
+        for index, page in enumerate(bad_pages):
+            with self.subTest(case=index), \
+                 mock.patch.object(mod, "authenticated_login", return_value="bot"), \
+                 mock.patch.object(mod, "api_get_json", side_effect=[first, second, page]), \
+                 mock.patch.object(mod, "api_post_json") as post, \
+                 mock.patch.object(mod, "api_patch_json") as patch:
+                with self.assertRaises(mod.FetchError):
+                    mod.post_review_comment("o", "r", 1, "body")
+                post.assert_not_called()
+                patch.assert_not_called()
+
+    def test_malformed_user_identity_never_posts(self):
+        for login in (None, {}, " ", "bot ", 123):
+            with self.subTest(login=login), \
+                 mock.patch.object(mod, "api_get_json", return_value={"login": login}) as get, \
+                 mock.patch.object(mod, "api_post_json") as post:
+                with self.assertRaises(mod.FetchError):
+                    mod.post_review_comment("o", "r", 1, "body")
+                get.assert_called_once_with("https://api.github.com/user")
+                post.assert_not_called()
 
     def test_updates_existing_comment(self):
         comments = [{"id": 42, "body": mod.COMMENT_MARKER + "\nolder",
@@ -747,7 +790,29 @@ class TestMain(unittest.TestCase):
             "Cache `changes.` Tests pass.", "Cache `changes.Tests pass`.",
             "Cache `changes`.Tests pass.", "Uses `pkg.Class.",
             "Uses ``pkg.Class``.", "Try e.g. something here."))
+        packed.extend([f"Cache changes{mark} Tests pass.", f"Build completes{mark} Docs follow."]
+                      for mark in ("❗", "❕", "❔", "❓", "⁉", "‽"))
+        packed.extend([f"„See https://example.com/a.{quote} Tests pass.",
+                       f"„Visit https://example.org/b.{quote} Docs follow."]
+                      for quote in ("“", "«", "」", "„", "』", "”**"))
+        packed.extend([f"See https://example.com/a.{selector} Tests pass.",
+                       f"Visit https://example.org/b.{selector} Docs follow."]
+                      for selector in ("\ufe0f", "\ufe00", "\U000e0100", "\u180b"))
+        packed.extend([f"Uses {name} in tests.", "Tests pass."] for name in (
+            "pkg.Class", "System.Text.Json", "process.env.NODE_ENV", "README.MD", "CookieJar.__iter__"))
+        packed.extend([first, "Tests pass."] for first in (
+            "Supports e.g. Python builds.", "Uses caches, i.e. local storage.",
+            "`Cache changes. Tests pass.`", "Reads src/a`b.js.", "See https://example.com/`abc.",
+            "Checks `.env.` in tests.", "Calls `self.clear(cookie.)` here."))
+        packed.extend([["`A.` `B.` `C.`", "D.", "E."],
+                       ["`A.` `B.` `C.`", "Tests pass.", "Docs follow."]])
         invalid = [dict(VALID_REVIEW, summary=summary) for summary in packed]
+        for value in ("Updates `pkg.Class``__iter__` in tests.",
+                      "See https://example.com/`a_b`/file.js for details.",
+                      "See https://`example.com`/a here.", "Avoid hidden\ufe0f marks."):
+            for field in ("summary", "risks", "suggestions"):
+                items = [value, "Tests pass."] if field == "summary" else [value]
+                invalid.append(dict(VALID_REVIEW, **{field: items}))
         invalid.extend(dict(VALID_REVIEW, risks=[risk]) for risk in (
             "[risk]()", "[risk](url)", "<123@example.com>", "[[risk]]()", "[a [nested] label]()"))
         invalid.extend(dict(VALID_REVIEW, confidence=value) for value in (
@@ -774,6 +839,21 @@ class TestMain(unittest.TestCase):
                        "handlers[index]()", "__iter__", "CookieJar.__iter__")
         sentences.extend(f"Uses `{name}` in tests." for name in identifiers)
         cases = [dict(VALID_REVIEW, summary=[sentence, "Tests pass."]) for sentence in sentences]
+        for name in (".env", ".gitignore", ".github/workflows/test.yml", "src/.config/.env.local",
+                     "self.clear(cookie.domain,cookie.path,cookie.name)", "std::vector"):
+            text = f"Checks `{name}` in tests."
+            cases.append(dict(VALID_REVIEW, summary=[text, "Tests pass."],
+                              risks=[text], suggestions=[text]))
+        for url in ("https://github.com/acme/lib/blob/main/test_requests.py",
+                    "https://example.com/a_b", "https://example.com/?q=foo_bar",
+                    "https://example.com/a~b", "https://example.com/a*b",
+                    "https://example.com/?q[]=1", "https://example.com/a__b__",
+                    "https://example.com/a~", "https://example.com/a*",
+                    "https://example.com/path(a_b)", "https://example.com/a[0]",
+                    "https://example.com/a_b?q=first_name&alt=a~b"):
+            cases.append(dict(VALID_REVIEW, summary=[f"Fixes {url}.", "Tests pass."],
+                              risks=[f"Test __iter__ at {url}."],
+                              suggestions=[f"Check {url} with `pkg.Class`."]))
         literals = ["handlers[index]()", "see[risk]()", "__iter__", "CookieJar.__iter__"]
         cases.append(dict(VALID_REVIEW, confidence="Low", risks=literals,
                           suggestions=[f"Use `{name}`." for name in literals]))
@@ -901,6 +981,38 @@ class TestMain(unittest.TestCase):
             resolve_backend=mock.Mock(return_value="api"),
             generate_review=mock.Mock(side_effect=mod.BackendError("timeout")))
         self.assertEqual(code, 4)
+
+    @mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": "bot"})
+    def test_lost_post_response_is_not_retried(self):
+        comments = TestPosting.comment_pages(10) + [[]]
+        writes = []
+
+        def transport(request, **kwargs):
+            if request.get_method() == "GET":
+                page = int(request.full_url.split("&page=")[1])
+                return FakeResponse(json.dumps(comments[page - 1]).encode())
+            writes.append(request.get_method())
+            if request.get_method() == "POST":
+                comments[-1].append({"id": 1001, "user": {"login": "bot"},
+                                     "body": json.loads(request.data)["body"]})
+                raise ConnectionResetError("response lost")
+            self.assertTrue(request.full_url.endswith("/issues/comments/1001"))
+            return FakeResponse(b'{"html_url":"u"}')
+
+        def publish():
+            return self.run_main(
+                ["--pr", "o/r#1", "--post"], fetch=self.synthetic_fetch,
+                resolve_backend=mock.Mock(return_value="api"),
+                generate_review=mock.Mock(return_value=VALID_REVIEW))
+
+        with mock.patch.object(mod, "github_token", return_value="token"), \
+             mock.patch.object(mod.urllib.request, "urlopen", side_effect=transport), \
+             mock.patch("time.sleep"):
+            code, out, err = publish()
+            self.assertEqual((code, out, writes), (3, "", ["POST"]))
+            self.assertIn("may have been created", err)
+            self.assertEqual(publish()[0], 0)
+            self.assertEqual(writes, ["POST", "PATCH"])
 
     def test_post_fetch_error_exits_3(self):
         code, _, err = self.run_main(

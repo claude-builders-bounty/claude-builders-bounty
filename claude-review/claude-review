@@ -5,8 +5,8 @@ Takes a pull request URL, fetches its diff from the GitHub REST API, builds
 a structured review prompt and asks Claude to answer with a strict JSON
 structure: 2-3 summary sentences, a risk list, a suggestion list and an
 enumerated confidence score. Python validates that structure and renders
-the final Markdown comment, so the required output format is guaranteed by
-the tool itself, not left to the model.
+the final Markdown comment. Sentence boundaries are checked syntactically
+using the technical-token convention documented in the README.
 
 Two LLM backends are supported and auto-detected:
 
@@ -93,6 +93,7 @@ Contract rules (validated automatically; invalid output is rejected):
 - Use single backticks around technical tokens such as `pkg.Class`,
   `handlers[index]()` or `__iter__` in any field except confidence. Each
   span must be one identifier, path, version or call without spaces.
+  Separate adjacent spans with spaces and keep backticks out of URLs.
 - In the summary, put sentence punctuation outside backticks. Use no other
   sentence punctuation or abbreviations. Bare HTTP(S) URLs with queries,
   paths, versions and method calls are allowed. A bare dotted name like
@@ -258,9 +259,8 @@ def _api_call(url, method="GET", payload=None,
               attempts=FETCH_ATTEMPTS, want_json=True, label="GitHub API"):
     """GitHub API request with retries on network errors and rate limits.
 
-    Retries connection errors, timeouts and HTTP 429. Raises FetchError on
-    HTTP errors, exhausted network errors and invalid JSON payloads; never
-    raises anything else.
+    Retry connection errors, timeouts and HTTP 429 for GET and PATCH.
+    A POST may already have created a comment when its response is lost.
     """
     headers = {
         "Accept": accept,
@@ -272,6 +272,8 @@ def _api_call(url, method="GET", payload=None,
         headers["Authorization"] = "Bearer " + token
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
 
+    if method == "POST":
+        attempts = 1
     raw = None
     last_error = None
     for attempt in range(1, attempts + 1):
@@ -293,6 +295,9 @@ def _api_call(url, method="GET", payload=None,
             raise FetchError("%s HTTP %d for %s: %s" % (label, exc.code, url, detail))
         except (urllib.error.URLError, OSError, TimeoutError,
                 http.client.HTTPException) as exc:
+            if method == "POST":
+                raise FetchError("network error for %s: %s. The comment may have been created. "
+                                 "Check the PR before retrying." % (url, exc)) from exc
             last_error = FetchError(
                 "network error for %s (attempt %d/%d): %s" % (url, attempt, attempts, exc))
             if attempt < attempts:
@@ -681,15 +686,22 @@ _HTML = re.compile(r"<[A-Za-z/!?]|<[^<>\s@]+@[^<>\s@]+>|&(?:#(?:[xX][\da-fA-F]+|
 # form only, then escape its brackets when rendering plain text.
 _INDEXED_CALL = re.compile(r"(?<=[\w$])\[[\w$.]+\]\(\)")
 _LINK = re.compile(r"!\[|\]\(|^\[.*?\]:")
-_CODE_TOKEN = re.compile(r"(?:\.{0,2}/)?[\w$-]+(?:[./][\w$-]+)*(?:\[[\w$.]+\])?(?:\([\w$,]*\))?")
+# Each separator needs a following component. A leading dot belongs to a
+# filename, never to the end of a code span or a qualified argument.
+_QUALIFIED = r"[\w$]+(?:\.[\w$]+)*"
+_CODE_TOKEN = re.compile(
+    r"(?:\.{0,2}/)?\.?[\w$-]+(?:(?:/\.?|\.|::)[\w$-]+)*"
+    rf"(?:\[{_QUALIFIED}\])?(?:\((?:{_QUALIFIED}(?:,{_QUALIFIED})*)?\))?"
+)
 _DOTTED_NAME = re.compile(r"[\w$-]+(?:\.[\w$-]+)+")
 _PATH = re.compile(r"(?:\.{0,2}/)?(?:[\w.-]+/)+[\w-]+(?:\.[\w-]+)*")
 _VERSION = re.compile(r"[vV]?\d+(?:\.\d+)+")
-_URL = re.compile(r"https?://[^\s`<>]+", re.I)
+# Capture the full URL so split() keeps it separate from the text to escape.
+_URL = re.compile(r"(https?://[^\s`<>]+)", re.I)
 _SENTENCE_MARK = re.compile(r"[.!?]")
-# The contract uses ASCII sentence endings. Reject common non-ASCII
-# alternatives anywhere, including immediately after a URL.
-_UNICODE_STOP = re.compile(r"[。、！？｡…․‥؟۔։।॥‽‼⁇⁈⁉﹒﹖﹗．]")
+# Include symbols such as the heavy exclamation mark as well as punctuation.
+_STOP_NAME = re.compile(r"FULL STOP|QUESTION MARK|EXCLAMATION|INTERROBANG|ELLIPSIS|DANDA|DOT LEADER")
+_VARIATION_SELECTOR = re.compile(r"[\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 
 _EXPECTED_KEYS = ("summary", "risks", "suggestions", "confidence")
 
@@ -712,7 +724,8 @@ def _text_problems(value, label):
             return ["%s contains a control character (U+%04X)" % (label, code)]
         if 0xD800 <= code <= 0xDFFF:
             return ["%s contains an isolated surrogate (U+%04X)" % (label, code)]
-        if code in _INVISIBLE_CODEPOINTS or unicodedata.category(char) in ("Cf", "Zl", "Zp"):
+        if (code in _INVISIBLE_CODEPOINTS or _VARIATION_SELECTOR.match(char)
+                or unicodedata.category(char) in ("Cf", "Zl", "Zp")):
             return ["%s contains an invisible character (U+%04X)" % (label, code)]
     if not any(char.isalnum() for char in value):
         return ["%s must contain visible letters or numbers" % label]
@@ -721,6 +734,9 @@ def _text_problems(value, label):
         return ["%s contains HTML or Markdown structure" % label]
     if "```" in value or "~~~" in value:
         return ["%s contains a Markdown code-fence delimiter" % label]
+    if "``" in value or any("`" in word and re.search(r"https?://", word, re.I)
+                            for word in value.split()):
+        return ["%s must separate code spans and keep backticks out of URLs" % label]
     parts = value.split("`")
     if len(parts) % 2 == 0 or any(not _CODE_TOKEN.fullmatch(t) for t in parts[1::2]):
         return ["%s must use backticks only around single technical tokens" % label]
@@ -747,17 +763,23 @@ def _has_internal_punctuation(sentence):
     explicit code spans there. Keep bare names in terminal position for
     compatibility with short summaries such as "Fixes app.js."
     """
-    if _UNICODE_STOP.search(sentence):
-        return True
+    for char in sentence:
+        if not char.isascii() and unicodedata.category(char)[0] in "PS":
+            if char == "、" or _STOP_NAME.search(unicodedata.name(char, "")):
+                return True
     # Spans have already been checked by _text_problems. Never mask prose.
     tokens = re.sub(r"`[^`]+`", "CODE", sentence[:-1]).split()
     for i, token in enumerate(tokens):
         if not _SENTENCE_MARK.search(token):
             continue
         if _URL.fullmatch(token):
-            # Keep query punctuation, but check for a stop after the URL.
-            if token.rstrip("\"'”’»)]}*_~")[-1] in ".!?":
-                return True
+            # A stop can precede quotes, markup or combining marks. Only
+            # examine the suffix so query punctuation stays inside the URL.
+            for char in reversed(token):
+                if char in ".!?":
+                    return True
+                if unicodedata.category(char)[0] not in "PSM":
+                    break
             continue
         name = token.rstrip(",;:")
         if _PATH.fullmatch(name) or _VERSION.fullmatch(name):
@@ -850,11 +872,31 @@ def normalize_structured(review):
     }
 
 
+def _autolink(token):
+    """Keep prose punctuation outside a GFM autolink, including unmatched closers."""
+    excess = {b: token.count(b) - token.count(a) for a, b in ("()", "[]", "{}")}
+    end = len(token)
+    while end:
+        char = token[end - 1]
+        if char in excess:
+            if excess[char] <= 0:
+                break
+            excess[char] -= 1
+        elif char not in ".,;:!?\"'" and unicodedata.category(char) not in ("Pi", "Pf", "Ps", "Pe"):
+            break
+        end -= 1
+    return "<%s>%s" % (token[:end], token[end:])
+
+
 def _inline_markdown(value):
-    """Preserve validated code spans and keep Markdown syntax literal elsewhere."""
+    """Escape plain text only. Backslashes in a URL change its destination."""
+    def escape(text):
+        return re.sub(r"([\\*~_\[\]])", r"\\\1", text)
+
     parts = value.split("`")
     for i in range(0, len(parts), 2):
-        parts[i] = re.sub(r"([\\*~_\[\]])", r"\\\1", parts[i])
+        parts[i] = "".join(_autolink(chunk) if j % 2 else escape(chunk)
+                           for j, chunk in enumerate(_URL.split(parts[i])))
     return "`".join(parts)
 
 
@@ -1000,7 +1042,7 @@ def generate_review(prompt, backend, model, timeout):
 
 
 # --------------------------------------------------------------------------
-# Posting (idempotent)
+# Posting
 # --------------------------------------------------------------------------
 
 def authenticated_login():
@@ -1012,9 +1054,14 @@ def authenticated_login():
         user = api_get_json("https://api.github.com/user")
     except FetchError as exc:
         raise FetchError("cannot identify the GitHub comment author: %s" % exc) from exc
-    if not isinstance(user, dict) or not user.get("login"):
-        raise FetchError("missing login in GitHub /user response")
-    return user["login"]
+    return _login(user, "GitHub /user response")
+
+
+def _login(user, source):
+    login = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(login, str) or not login or any(c.isspace() for c in login):
+        raise FetchError("missing or invalid login in %s" % source)
+    return login
 
 
 def find_existing_review_comment(owner, repo, number):
@@ -1024,22 +1071,30 @@ def find_existing_review_comment(owner, repo, number):
         owner, repo, number)
     # Only a short page proves that no earlier review exists. A failed
     # lookup must propagate to the caller before it can create a duplicate.
+    seen_ids = set()
     page = 1
     while True:
         comments = api_get_json("%s?per_page=100&page=%d" % (base, page))
-        if not isinstance(comments, list):
+        if not isinstance(comments, list) or len(comments) > 100:
             raise FetchError("unexpected comments response for PR #%d" % number)
+        # Check the whole page for malformed or duplicate IDs before writing.
+        found = None
         for comment in comments:
-            if not isinstance(comment, dict):
-                continue
-            first_line = (comment.get("body") or "").partition("\n")[0]
+            if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+                raise FetchError("malformed comment on page %d of PR #%d" % (page, number))
+            comment_id = comment.get("id")
+            if type(comment_id) is not int or comment_id <= 0:
+                raise FetchError("invalid comment ID on page %d of PR #%d" % (page, number))
+            if comment_id in seen_ids:
+                raise FetchError("repeated comment ID on page %d of PR #%d" % (page, number))
+            seen_ids.add(comment_id)
+            first_line = comment["body"].partition("\n")[0]
             if first_line.rstrip("\r") != COMMENT_MARKER:
                 continue
-            author = (comment.get("user") or {}).get("login")
-            if author == login:
-                return comment.get("id")
-        if len(comments) < 100:
-            return None
+            if _login(comment.get("user"), "marked comment") == login and found is None:
+                found = comment_id
+        if found is not None or len(comments) < 100:
+            return found
         page += 1
 
 
@@ -1092,8 +1147,7 @@ def build_parser():
     parser.add_argument("--dry-run", action="store_true",
                         help="print the constructed prompt and exit without calling any LLM")
     parser.add_argument("--post", action="store_true",
-                        help="post the review as a comment on the PR (idempotent: an "
-                             "existing claude-review comment is updated); "
+                        help="post a PR comment or update a matching previous review; "
                              "requires gh auth or GITHUB_TOKEN")
     parser.add_argument("--header", default=None, metavar="TEXT",
                         help="header line prepended when posting with --post")
