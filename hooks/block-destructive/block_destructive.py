@@ -573,90 +573,81 @@ def tokenize(command, dialect):
 # analysis
 # --------------------------------------------------------------------------
 
-# PowerShell script blocks that ARE invoked with their block argument: a
-# `{ ... }` after one of these cmdlets/aliases runs, so its words are
-# analysed as commands. `Write-Output { ... }` / `$x = { ... }` blocks are
-# data and must NOT be analysed (re-review R4 false positives).
-PS_BLOCK_INVOKERS = {"where-object", "foreach-object", "where",
-                     "group-object", "?", "%"}
-
-# Tokens after which a `{` opens a command-position script block
-# (if/foreach/switch bodies, `& { ... }`, pipelines, line starts).
-PS_BLOCK_OPEN_OPS = {")", "{", "&", "|", "||", "&&", ";"}
+# Common cmdlets that evaluate a script block, including named parameters.
+PS_BLOCK_INVOKERS = {"where-object", "foreach-object", "where", "foreach",
+                     "group-object", "invoke-command", "icm", "?", "%"}
+PS_BLOCK_PARAMS = {"-begin", "-process", "-end", "-parallel", "-filterscript",
+                   "-scriptblock", "-property"}
 
 
-def _ps_brace_command_position(prev):
-    """True when a `{` token right after `prev` opens a script block that
-    PowerShell will execute (control keyword or invoking cmdlet before it,
-    after `)`, after `&`/pipeline operators, or at a line start)."""
-    if prev is None:
-        return False
+def _ps_method_calls(tokens):
+    """Opening braces of literal script blocks followed by .Invoke()."""
+    stack = []
+    invoked = set()
+    for i, token in enumerate(tokens):
+        if token == (OP, "{"):
+            stack.append(i)
+        elif token == (OP, "}") and stack:
+            start = stack.pop()
+            j = i + 1
+            while j < len(tokens) and tokens[j] == (OP, ")"):
+                j += 1
+            if (j + 1 < len(tokens) and isinstance(tokens[j], Word)
+                    and tokens[j].text.lower() == ".invoke"
+                    and tokens[j + 1] == (OP, "(")):
+                invoked.add(start)
+    return invoked
+
+
+def _ps_runs_block(prev, words):
     if isinstance(prev, Word):
-        low = prev.text.lower()
-        return low in CONTROL_WORDS or low in PS_BLOCK_INVOKERS
-    if not isinstance(prev, tuple) or not prev:
-        return False
-    kind = prev[0]
-    value = prev[1] if len(prev) > 1 else None
-    if kind == NL:
-        return True
-    return kind == OP and value in PS_BLOCK_OPEN_OPS
+        name = prev.text.lower()
+        if name in PS_BLOCK_PARAMS:
+            return words[0].text.lower() in PS_BLOCK_INVOKERS
+        return name in CONTROL_WORDS or name in PS_BLOCK_INVOKERS or name == "."
+    return prev in ((NL,), (OP, ")"), (OP, "{"), (OP, "&"), (OP, "|"),
+                    (OP, "||"), (OP, "&&"), (OP, ";"))
 
 
 def split_segments(tokens, split_braces=False):
-    """Split a token list into simple-command segments (word lists).
-    Segments are separated by newlines and by ; | || && &. Other operators
-    (parentheses, redirections, commas) are ignored for our purposes.
-    With split_braces=True (PowerShell), a `{` that opens a command-position
-    script block (after if/foreach/switch, after `&`, ...) also separates,
-    and the matching `}` closes it; the words inside are analysed as
-    commands. Braces that are argument values (`Write-Output { ... }`,
-    `$x = { ... }`) or expression contents (`Remove-Item -Path ({ "demo"
-    }.Invoke()) -Recurse -Force`) do NOT separate: their words are data
-    (re-review R4), while the flags of the command around an expression
-    stay with it."""
-    segments = [[]]
-    brace_depth = 0
-    skip_depth = 0  # > 0 while inside a non-command { ... } data block
-    prev = None
-    for token in tokens:
-        if isinstance(token, Word):
-            if skip_depth == 0:
-                segments[-1].append(token)
-            prev = token
-            continue
-        # Newline tokens are one-element tuples ((NL,)); operator tokens
-        # are (OP, value). Never unpack blindly: a malformed or unexpected
-        # token must not crash the hook (C1 regression: "rm -rf x\n" used
-        # to raise ValueError here and fail open silently).
-        if not isinstance(token, tuple) or not token:
-            continue
-        kind = token[0]
-        value = token[1] if len(token) > 1 else None
-        if split_braces and kind == OP and value == "{":
-            if _ps_brace_command_position(prev):
-                brace_depth += 1
-                if segments[-1]:
-                    segments.append([])
-            else:
+    """Keep each PowerShell expression or invoked block in its own command
+    context. A pipeline inside parentheses must not split the outer argv.
+    Skip data blocks as a whole, including their nested blocks."""
+    invoked = _ps_method_calls(tokens) if split_braces else set()
+    segments = []
+    parents = []
+    words = []
+    in_switch = False
+    skip_depth = 0
+    for i, token in enumerate(tokens):
+        if skip_depth:
+            if token == (OP, "{"):
                 skip_depth += 1
-            prev = token
-            continue
-        if split_braces and kind == OP and value == "}":
-            if skip_depth > 0:
+            elif token == (OP, "}"):
                 skip_depth -= 1
-            elif brace_depth > 0:
-                brace_depth -= 1
-                if segments[-1]:
-                    segments.append([])
-            # a `}` that closes nothing is ordinary expression text: no
-            # separation, its surrounding words stay in one segment
-            prev = token
             continue
-        if kind == NL or (kind == OP and value in SEGMENT_BREAK_OPS):
-            if segments[-1]:
-                segments.append([])
-        prev = token
+        if isinstance(token, Word):
+            words.append(token)
+        elif split_braces and token in ((OP, "{"), (OP, "(")):
+            brace = token == (OP, "{")
+            prev = tokens[i - 1] if i else None
+            if brace and not (in_switch or i in invoked or _ps_runs_block(prev, words)):
+                skip_depth = 1
+                continue
+            parents.append((words, in_switch))
+            in_switch = brace and bool(words) and words[0].text.lower() == "switch"
+            words = []
+        elif split_braces and token in ((OP, "}"), (OP, ")")) and parents:
+            segments.append(words)
+            words, in_switch = parents.pop()
+        elif token == (NL,) or (token[0] == OP and token[1] in SEGMENT_BREAK_OPS):
+            # A switch body may start on the next line.
+            if split_braces and token == (NL,) and words and words[0].text.lower() == "switch":
+                continue
+            segments.append(words)
+            words = []
+    segments.append(words)
+    segments.extend(parent for parent, _ in parents)
     return [segment for segment in segments if segment]
 
 
@@ -670,23 +661,10 @@ def resolve_executable(words):
         text = words[i].text
         low = text.lower()
         if low in ("for", "select"):
-            # `for VAR in LIST; do CMD; done` / `select N in LIST; do ...`:
-            # the loop variable and the list words are data, never the
-            # executable (re-review R4: `for rm in -rf; do ...` used to
-            # report the loop variable as the command).
-            i += 1
-            if i < n:
-                i += 1  # the loop variable name
-            while i < n and words[i].text.lower() != "in":
-                i += 1
-            if i >= n:
-                return None, None
-            i += 1  # past `in`
-            while i < n and words[i].text.lower() != "do":
-                i += 1
-            if i >= n:
-                return None, None  # no `do` body in this segment
-            continue
+            # The body begins after a separator, in the next segment.
+            # Even a literal "do" in the list is data. Substitutions have
+            # already been analysed by analyze_words.
+            return None, None
         if low in CONTROL_WORDS:
             i += 1
             continue
@@ -824,18 +802,19 @@ def git_force_push(words, exe_index):
 
 
 DROP_TABLE_RE = re.compile(r"\bdrop\s+(?:temporary\s+|temp\s+)?table\b", re.IGNORECASE)
-TRUNCATE_RE = re.compile(r"\btruncate\b", re.IGNORECASE)
-DELETE_FROM_RE = re.compile(r"\bdelete\s+from\b", re.IGNORECASE)
-WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
+# Require a target, excluding the numeric function and a lone column alias.
+TRUNCATE_RE = re.compile(r"(?<![\w$])truncate\s+(?=[^\s(;])", re.IGNORECASE)
+DELETE_SCOPE_RE = re.compile(
+    r"[()]|(?<![\w$])(?:(delete\s+from)|where)(?![\w$])", re.IGNORECASE)
 
 # Executables that are themselves a bare SQL statement typed into the shell.
 BARE_SQL_EXES = {"drop", "delete"}  # `truncate` has its own coreutils-aware branch
 
 
-DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+DOLLAR_TAG_RE = re.compile(r"(?<![\w$])\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
-def _sql_clean(text, hash_comment=True, dollar_quote=False):
+def _sql_clean(text, exe_name):
     """Remove SQL string literals, quoted identifiers and comments from a
     chunk of SQL text, so that dangerous-looking text inside them is not
     executed SQL and, conversely, a WHERE hidden in a comment does not
@@ -849,28 +828,30 @@ def _sql_clean(text, hash_comment=True, dollar_quote=False):
       $tag$ ... $tag$                     -> string when dollar_quote
                                              (PostgreSQL dollar quoting)
     """
+    hash_comment = exe_name in MYSQL_FAMILY
+    dollar_quote = exe_name in POSTGRES_FAMILY
+    quotes = {"'": "'", '"': '"'}
+    if hash_comment or exe_name == "sqlite3":
+        quotes["`"] = "`"
+    if exe_name in ("sqlite3", "sqlcmd", "osql"):
+        quotes["["] = "]"
     out = []
     i = 0
     n = len(text)
     while i < n:
         c = text[i]
-        if c == "'":
-            j = i + 1
-            while j < n:
-                if text[j] == "'":
-                    if text[j + 1:j + 2] == "'":
-                        j += 2
+        if c in quotes:
+            end = quotes[c]
+            i += 1
+            while i < n:
+                if text[i] == end:
+                    if text[i + 1:i + 2] == end:
+                        i += 2
                         continue
+                    i += 1
                     break
-                j += 1
+                i += 1
             out.append(" '' ")
-            i = j + 1 if j < n else n
-            continue
-        if c == '"':
-            j = text.find('"', i + 1)
-            j = n if j == -1 else j
-            out.append(' "" ')
-            i = j + 1
             continue
         if dollar_quote and c == "$":
             match = DOLLAR_TAG_RE.match(text, i)
@@ -881,16 +862,25 @@ def _sql_clean(text, hash_comment=True, dollar_quote=False):
                     out.append(" '' ")
                     i = end + len(tag)
                     continue
-        if text[i:i + 2] in ("--", "/*"):
-            if text[i:i + 2] == "--":
-                j = text.find("\n", i)
-            else:
-                j = text.find("*/", i + 2)
-                j = n if j == -1 else j + 2
-            i = n if j == -1 else j
+        if text.startswith("/*", i):
+            # PostgreSQL supports nested block comments.
+            level = 1
+            i += 2
+            while i < n and level:
+                if text.startswith("*/", i):
+                    level -= 1
+                    i += 2
+                elif exe_name in POSTGRES_FAMILY and text.startswith("/*", i):
+                    level += 1
+                    i += 2
+                else:
+                    i += 1
             out.append(" ")
             continue
-        if c == "#" and hash_comment:
+        # MySQL parses 2--1 as arithmetic, not the start of a comment.
+        if (c == "#" and hash_comment) or (
+                text.startswith("--", i) and
+                (not hash_comment or i + 2 == n or text[i + 2].isspace())):
             j = text.find("\n", i)
             i = n if j == -1 else j
             out.append(" ")
@@ -904,151 +894,102 @@ MYSQL_FAMILY = {"mysql", "mysqlsh", "mariadb"}
 POSTGRES_FAMILY = {"psql"}
 
 
-def _sql_client_flags(exe_name):
-    """(hash_comment, dollar_quote) for the SQL dialect of a client:
-    `#` is a line comment in the MySQL family but the XOR operator in
-    PostgreSQL; dollar quoting ($tag$...$tag$) is PostgreSQL-only
-    (re-review R2)."""
-    low = (exe_name or "").lower()
-    hash_comment = low in MYSQL_FAMILY
-    dollar_quote = low in POSTGRES_FAMILY
-    return hash_comment, dollar_quote
-
-
-def _has_truncate_statement(text):
-    """True for a TRUNCATE statement, not the MySQL numeric function
-    TRUNCATE(x, d) (re-review MEDIUM: `SELECT TRUNCATE(12.345,2)` is a
-    SELECT, not a truncation)."""
-    for match in TRUNCATE_RE.finditer(text):
-        rest = text[match.end():].lstrip()
-        if rest.startswith("("):
-            continue
-        return True
-    return False
-
-
-def _delete_has_where_at_same_depth(statement):
-    """True when every `DELETE FROM` of the statement has a WHERE clause at
-    the same parenthesis depth after it. A WHERE inside a subquery or CTE
-    belongs to that subquery, not to the DELETE (re-review R2:
-    `WITH q AS (SELECT id FROM a WHERE active) DELETE FROM demo` deletes
-    every row, and `DELETE FROM t RETURNING (SELECT 1 WHERE true)` too)."""
-    depths = []
-    depth = 0
-    for char in statement:
-        depths.append(depth)
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(0, depth - 1)
-    deletes = [match.start() for match in DELETE_FROM_RE.finditer(statement)]
-    if not deletes:
-        return True
-    wheres = [(match.start(), depths[match.start()])
-              for match in WHERE_RE.finditer(statement)]
-    for position in deletes:
-        at_depth = depths[position]
-        if not any(where_pos > position and where_depth == at_depth
-                   for where_pos, where_depth in wheres):
-            return False
-    return True
+def _unfiltered_delete(statement):
+    """Each parenthesized scope owns its pending DELETE. A sibling CTE
+    cannot supply a WHERE for a DELETE whose scope already closed."""
+    pending = [False]
+    for match in DELETE_SCOPE_RE.finditer(statement):
+        token = match[0]
+        if token == "(":
+            pending.append(False)
+        elif token == ")":
+            if pending[-1]:
+                return True
+            if len(pending) > 1:
+                pending.pop()
+        elif match[1]:  # DELETE FROM
+            if pending[-1]:
+                return True
+            pending[-1] = True
+        else:  # WHERE
+            pending[-1] = False
+    return any(pending)
 
 
 def _sql_reasons_in_text(text, exe_name=None):
     """Check one chunk of SQL text. Comments and quoted literals are
     stripped first: `DELETE FROM t -- WHERE id=1` has no real WHERE, and
     `DELETE FROM t WHERE note = 'drop table x'` really has one."""
-    hash_comment, dollar_quote = _sql_client_flags(exe_name)
-    text = _sql_clean(text, hash_comment=hash_comment,
-                      dollar_quote=dollar_quote)
+    text = _sql_clean(text, exe_name)
     reasons = []
     if DROP_TABLE_RE.search(text):
         reasons.append("sql_drop_table")
-    if _has_truncate_statement(text):
+    if TRUNCATE_RE.search(text):
         reasons.append("sql_truncate")
-    for statement in text.split(";"):
-        if DELETE_FROM_RE.search(statement) \
-                and not _delete_has_where_at_same_depth(statement):
-            reasons.append("sql_delete_without_where")
-            break
+    if any(_unfiltered_delete(stmt) for stmt in text.split(";")):
+        reasons.append("sql_delete_without_where")
     return reasons
 
 
-# Options that carry the SQL itself: their value is SQL even when it
-# starts with a dash (re-review R2: `psql -c '-- migration\nDROP TABLE x'`
-# used to be discarded because the argument began with `-`).
-SQL_QUERY_OPTS = {"-c", "-e", "-C", "--query", "--execute"}
-# Connection options whose value is NOT SQL (a database name, a host, ...):
-# the word after them is dropped (re-review MEDIUM: `psql -d truncate`
-# named a database "truncate").
-SQL_VALUE_OPTS = {"-d", "-D", "-h", "-p", "-P", "-U", "-u", "-n",
-                  "--host", "--port", "--user", "--database", "--dbname"}
+# Query options and common options taking a non-SQL value. In particular,
+# psql -n takes no value and mysql -p has an optional attached password.
+PSQL_QUERIES = {"-c", "--command"}
+PSQL_VALUES = {"-d", "-h", "-p", "-U", "-P", "-v", "-f", "-F", "-o", "-L", "-R", "-T",
+               "--host", "--port", "--username", "--dbname"}
+MYSQL_QUERIES = {"-e", "--execute"}
+MYSQL_VALUES = {"-D", "-h", "-P", "-u", "-S", "--host", "--port", "--user",
+                "--database", "--socket"}
+OTHER_QUERIES = {"-c", "-e", "-C", "--query", "--execute"}
+OTHER_VALUES = {"-d", "-D", "-h", "-p", "-P", "-U", "-u", "-n",
+                "--host", "--port", "--user", "--database", "--dbname"}
 
 
-def _sql_payload_words(words, exe_name=None):
-    """The words of a DB-client command that can carry SQL: operands,
-    `--opt=value` attachments and the values of the SQL-carrying query
-    options. Plain option words (`--server`, ...) are dropped so that a
-    client flag cannot be mistaken for SQL; the values of connection
-    options are dropped too."""
-    payload = []
-    expect_sql_value = False
-    skip_value = False
-    for word in words:
-        text = word.text
-        if expect_sql_value:
-            expect_sql_value = False
-            skip_value = False
-            payload.append(text)
-            continue
-        if skip_value:
-            skip_value = False
-            continue
-        if text in SQL_QUERY_OPTS:
-            expect_sql_value = True
-            continue
-        if text in SQL_VALUE_OPTS:
-            skip_value = True
-            continue
-        if text.startswith("-") and text != "-":
-            attached_connection_value = any(
-                opt.startswith("--") and text.startswith(opt + "=")
-                for opt in SQL_VALUE_OPTS)
-            if attached_connection_value:
-                continue  # e.g. --host=truncate: a connection value
-            for opt in SQL_QUERY_OPTS:
-                if opt.startswith("--"):
-                    if text.startswith(opt + "="):
-                        after = text.split("=", 1)[1]
-                        if after.strip():
-                            payload.append(after)
-                        break
-                elif len(text) > len(opt) and text.startswith(opt):
-                    # attached query value, e.g. `-c' DROP TABLE demo'`
-                    # tokenised as one word (re-review R2 sql19)
-                    payload.append(text[len(opt):])
+def _sql_payload_words(words, exe_name):
+    """Yield query arguments separately from positional SQL (e.g. stdin).
+    The first option taking a value ends a short-option cluster."""
+    clustered = exe_name in POSTGRES_FAMILY or exe_name in MYSQL_FAMILY
+    if exe_name in POSTGRES_FAMILY:
+        queries, values = PSQL_QUERIES, PSQL_VALUES
+    elif exe_name in MYSQL_FAMILY:
+        queries, values = MYSQL_QUERIES, MYSQL_VALUES
+    else:
+        queries, values = OTHER_QUERIES, OTHER_VALUES
+    args = iter(word.text for word in words)
+    operands = []
+    for arg in args:
+        if arg.startswith("--"):
+            opt, sep, value = arg.partition("=")
+            if opt in values:
+                if not sep:
+                    next(args, None)
+            elif opt in queries:
+                yield value if sep else next(args, "")
+            elif sep and opt != "--password":
+                yield value
+        elif arg.startswith("-") and arg != "-":
+            # Only psql and MySQL are scanned for short-option clusters.
+            flags = arg[1:] if clustered else arg[1:2]
+            for i, flag in enumerate(flags, 2):
+                if "-" + flag in queries:
+                    yield arg[i:] or next(args, "")
                     break
-            else:
-                if "=" in text:
-                    after = text.split("=", 1)[1]
-                    if after.strip():
-                        payload.append(after)
-            continue
-        payload.append(text)
-    return payload
+                if "-" + flag in values:
+                    if i == len(arg):
+                        next(args, None)
+                    break
+                if flag == "p" and exe_name in MYSQL_FAMILY:
+                    break
+        else:
+            operands.append(arg)
+    yield from operands
+    if len(operands) > 1:
+        yield " ".join(operands)
 
 
-def sql_reasons(words, exe_name=None):
-    """Scan the words of a DB-client command for destructive SQL.
-    SQL-carrying words are checked individually (a quoted -c argument
-    usually holds one or more complete statements) and joined as well
-    (unquoted SQL spread over several words)."""
-    payload = _sql_payload_words(words, exe_name)
+def sql_reasons(words, exe_name):
     found = set()
-    for word in payload:
-        found.update(_sql_reasons_in_text(word, exe_name))
-    joined = " ".join(payload)
-    found.update(_sql_reasons_in_text(joined, exe_name))
+    for text in _sql_payload_words(words, exe_name):
+        found.update(_sql_reasons_in_text(text, exe_name))
     return sorted(found)
 
 
@@ -1127,7 +1068,7 @@ def analyze_words(words, dialect, depth=0):
             if git_force_push(words, exe_index):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
-            reasons.extend(sql_reasons(words, exe_name))
+            reasons.extend(sql_reasons(rest, exe_name))
         elif exe_name == "truncate":
             # coreutils `truncate` takes flags (-s, --help, ...); a bare
             # SQL TRUNCATE statement typed into the shell has none
@@ -1160,7 +1101,7 @@ def analyze_words(words, dialect, depth=0):
             if git_force_push(words, exe_index):
                 reasons.append("git_force_push")
         elif exe_name in DB_CLIENTS:
-            reasons.extend(sql_reasons(words, exe_name))
+            reasons.extend(sql_reasons(rest, exe_name))
         elif exe_name == "truncate":
             # coreutils `truncate` takes flags (-s, --help, ...); a bare
             # SQL TRUNCATE statement typed into the shell has none
@@ -1515,9 +1456,15 @@ def _norm_path(path):
 def _split_command_string(text):
     """Split a hook `command` string into argv-like words (quote aware)."""
     try:
-        return shlex.split(text, posix=(os.name != "nt"))
+        words = shlex.split(text, posix=(os.name != "nt"))
+        if os.name == "nt":
+            # Non-POSIX shlex preserves backslashes AND the outer quotes
+            # used by the two older Windows installers.
+            return [w[1:-1] if w.startswith('"') and w.endswith('"') else w
+                    for w in words]
+        return words
     except ValueError:
-        return text.split()
+        return []
 
 
 def _new_hook_handler(script_path):
@@ -1542,7 +1489,7 @@ def _handler_runs_script(handler, script_path):
         return False
     if handler.get("type", "command") != "command":
         return False
-    if handler.get("async"):
+    if handler.get("async") or handler.get("asyncRewake"):
         return False
     if handler.get("if"):
         return False
@@ -1595,36 +1542,24 @@ def install(settings_path, script_path):
     if not isinstance(pre_tool_use, list):
         sys.stderr.write("[%s] ERROR: PreToolUse must be a list.\n" % HOOK_NAME)
         return 1
+
     def covers_shell_tools(matcher):
-        """True when the entry matcher covers both tools this hook guards:
-        the exact "Bash|PowerShell" form (any order, extra matchers), a
-        wildcard ("*", ".*"), an omitted matcher (which covers every tool)
-        or an equivalent anchored regex such as "^(Bash|PowerShell)$"
-        (re-review R5: these are all covered by the matcher semantics of
-        https://code.claude.com/docs/en/hooks#matcher-patterns and must not
-        be duplicated)."""
-        if matcher is None:
+        """Recognize simple tool lists and anchored alternatives only.
+        Never execute a user-supplied regex or discard its prefix/suffix."""
+        if matcher is None or matcher in ("", "*", ".*"):
             return True
         if not isinstance(matcher, str):
             return False
-        pattern = matcher.strip()
-        if not pattern:
-            return True
-        pattern = re.sub(r"^\(\?[A-Za-z]+\)", "", pattern)
-        if pattern.startswith("^"):
-            pattern = pattern[1:]
-        if pattern.endswith("$"):
-            pattern = pattern[:-1]
-        outer = re.match(r"^\((.*)\)$", pattern, re.DOTALL)
-        if outer:
-            pattern = outer.group(1)
-        parts = {part.strip().lower()
-                 for part in pattern.split("|") if part.strip()}
-        if not parts:
-            return False
-        if "*" in parts or ".*" in parts:
-            return True
-        return {"bash", "powershell"} <= parts
+        if re.fullmatch(r"[a-zA-Z0-9_ ,|-]+", matcher):
+            names = {name.strip() for name in re.split(r"[,|]", matcher)}
+        else:
+            group = re.fullmatch(r"\^?\((?:\?:)?([a-zA-Z0-9_|-]+)\)\$?", matcher)
+            pattern = group[1] if group else matcher
+            parts = pattern.split("|")
+            if not all(re.fullmatch(r"\^?[a-zA-Z0-9_-]+\$?", part) for part in parts):
+                return False
+            names = {part.strip("^$") for part in parts}
+        return {"Bash", "PowerShell"} <= names
 
     def entry_status(entry):
         """(covers_shell_tools, has_exact_handler) for one PreToolUse entry."""
@@ -1649,7 +1584,6 @@ def install(settings_path, script_path):
                   and not (handler.get("args") or [])]
         if legacy:
             for handler in legacy:
-                handler.clear()
                 handler.update(_new_hook_handler(script_path))
             if settings_path.exists():
                 shutil.copy2(settings_path,

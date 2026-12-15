@@ -21,6 +21,7 @@ import atexit
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -72,8 +73,7 @@ class TestNormalCommands(unittest.TestCase):
         self.assertFalse(blocked("git push -u origin feature"))
 
     def test_git_push_force_with_lease_allowed(self):
-        # Documented choice: --force-with-lease is the safe alternative and
-        # the issue only asks to block --force / -f.
+        # The issue only asks to block --force / -f.
         self.assertFalse(blocked("git push --force-with-lease"))
         self.assertFalse(blocked("git push --force-with-lease origin main"))
 
@@ -1057,11 +1057,120 @@ class TestRereviewSqlPayload(unittest.TestCase):
 
     def test_long_query_options_carry_sql(self):
         self.assertTrue(blocked("psql --query='DROP TABLE demo'"))
+        self.assertTrue(blocked("psql --command='DROP TABLE demo'"))
+        self.assertTrue(blocked("clickhouse --query='DROP TABLE demo'"))
         self.assertTrue(blocked("mysql --execute='DROP TABLE demo'"))
 
     def test_connection_option_values_are_not_sql(self):
         self.assertFalse(blocked("psql -d truncate -c 'SELECT 1'"))
         self.assertFalse(blocked("mysql --host=truncate -e 'SELECT 1'"))
+
+
+class TestClientAndShellRegressions(unittest.TestCase):
+    def check_commands(self, commands, expected, tool="Bash"):
+        for command in commands:
+            with self.subTest(command=command):
+                proc = run_hook_process(command, tool=tool)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                if expected:
+                    self.assertIn("BLOCKED", proc.stderr)
+                else:
+                    self.assertEqual(proc.stderr, "")
+
+    def test_psql_command_options(self):
+        self.check_commands([
+            "psql -n --command='DROP TABLE demo'",
+            "psql -n -c'TRUNCATE demo'",
+            "psql --command '-- migration\nDROP TABLE demo'",
+            "psql -Xc'DROP TABLE demo'",
+            "psql -Xc '-- note\nDROP TABLE demo'",
+        ], 2)
+
+    def test_psql_no_readline_heredoc(self):
+        self.check_commands(["psql -n <<'SQL'\nDELETE FROM demo;\nSQL"], 2)
+
+    def test_mysql_prompt_does_not_consume_query(self):
+        self.check_commands([
+            "mysql -p --execute='TRUNCATE TABLE demo'",
+            "mysql -p -e'DELETE FROM demo'",
+            "mysql -p --execute '-- note\nDROP TABLE demo'",
+            "mysql -Be'TRUNCATE demo'",
+        ], 2)
+
+    def test_database_and_identifier_named_truncate(self):
+        self.check_commands([
+            "psql truncate -c 'SELECT 1'",
+            "psql -p 5432 --command='SELECT 1 AS truncate'",
+            "psql -c 'SELECT 1 AS t$truncate'",
+            "mysql -psecret -D truncate -e 'SELECT 1'",
+        ], 0)
+
+    def test_dollars_in_postgres_identifiers(self):
+        self.check_commands([
+            "psql -c 'SELECT 1 AS x$q$; DROP TABLE demo; SELECT 1 AS y$q$'",
+            "psql -c 'SELECT 1 AS x$$; DELETE FROM demo; SELECT 1 AS y$$'",
+            "psql -c 'SELECT $1, x$func; DELETE FROM demo RETURNING id AS where$val'",
+        ], 2)
+
+    def test_dollar_literals_remain_data(self):
+        self.check_commands([
+            "psql -c 'SELECT $$DROP TABLE demo$$, $func$DELETE FROM demo$func$'",
+            "psql -c 'DELETE FROM demo WHERE id = $1'",
+        ], 0)
+
+    def test_nested_postgres_comments(self):
+        self.check_commands(["psql -c 'SELECT 1 /* hi /* x */ DROP TABLE demo */'"], 0)
+        self.check_commands(["psql -c '/* outer /* nested */ */ DROP TABLE demo'"], 2)
+
+    def test_where_in_sibling_cte(self):
+        self.check_commands([
+            "psql -c 'WITH gone AS (DELETE FROM demo RETURNING id), "
+            "keep AS (SELECT 1 WHERE true) SELECT * FROM gone'",
+        ], 2)
+        self.check_commands([
+            "psql -c 'WITH gone AS (DELETE FROM demo WHERE id=1 RETURNING id), "
+            "keep AS (SELECT 1 WHERE true) SELECT * FROM gone'",
+        ], 0)
+
+    def test_mysql_comments_and_quoted_identifiers(self):
+        self.check_commands([
+            "mysql -e 'SELECT 2--1; DROP TABLE demo'",
+            "mysql -e 'DELETE FROM `where`'",
+            "sqlite3 app.db 'DELETE FROM [where]'",
+        ], 2)
+        self.check_commands(["mysql -e 'SELECT 1 -- DROP TABLE demo'"], 0)
+
+    def test_for_list_do_is_data(self):
+        self.check_commands(['for x in do rm -rf; do echo "$x"; done'], 0)
+        self.check_commands(['for x in do; do rm -rf "$x"; done',
+                             'for x in $(rm -rf demo); do echo "$x"; done'], 2)
+
+    def test_powershell_invoked_blocks(self):
+        body = "{ Remove-Item demo -Recurse -Force }"
+        self.check_commands([
+            "switch (1) { 1 " + body + " }",
+            "switch (1)\n{\n  1 " + body + "\n}",
+            "switch ('x') { 'a' { echo ok } 'x' " + body + " }",
+            body + ".Invoke()", "(" + body + ").Invoke()", ". " + body,
+            "1 | ForEach-Object -Process " + body,
+            "1 | Where-Object -FilterScript " + body,
+            "1 | ForEach-Object -Begin { echo ok } -Process { echo ok } -End " + body,
+            "Invoke-Command -ScriptBlock " + body,
+            "{ git push --force }.Invoke()",
+        ], 2, "PowerShell")
+
+    def test_powershell_nested_data(self):
+        body = "{ if ($true) { Write-Output ok }; Remove-Item demo -Recurse -Force }"
+        self.check_commands(["$x = " + body, "Write-Output " + body,
+                             "Write-Output '-Process' " + body], 0, "PowerShell")
+
+    def test_powershell_expression_preserves_outer_flags(self):
+        self.check_commands([
+            'Write-Output (Remove-Item demo -Recurse -Force)',
+            'Remove-Item -Path (Get-ChildItem | Where-Object { $_.Name -eq "x" }) -Recurse -Force',
+            'Remove-Item (& { "demo" }) -Recurse -Force',
+            'Remove-Item (1 | ForEach-Object { "demo" }) -Recurse -Force',
+        ], 2, "PowerShell")
 
 
 class TestRereviewGitOptionValues(unittest.TestCase):
@@ -1127,11 +1236,11 @@ class TestInstallRegistrationVerification(unittest.TestCase):
     and must not duplicate entries whose matcher already covers both
     tools."""
 
-    def _run_install(self, settings):
+    def _run_install(self, settings, script=HOOK_SCRIPT):
         return subprocess.run(
             [sys.executable, str(HOOK_SCRIPT), "--install",
              "--settings", str(settings),
-             "--script-path", str(HOOK_SCRIPT)],
+             "--script-path", str(script)],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace")
 
@@ -1211,23 +1320,66 @@ class TestInstallRegistrationVerification(unittest.TestCase):
             data = json.loads(settings.read_text(encoding="utf-8"))
             self.assertEqual(len(data["hooks"]["PreToolUse"]), 1)
 
+    def test_ineffective_registrations_are_supplemented(self):
+        for matcher, extra in [
+            ("Bash|PowerShell", {"asyncRewake": True}),
+            ("^(Edit|Bash|PowerShell|Write)Only$", {}),
+            ("bash|powershell", {}),
+            ("Bash|Powershell", {}),
+        ]:
+            with self.subTest(matcher=matcher), tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                handler = {"type": "command", "command": sys.executable,
+                           "args": [str(HOOK_SCRIPT)]}
+                self._write_entry(settings, matcher, {**handler, **extra})
+                proc = self._run_install(settings)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("already installed", proc.stdout)
+                entries = json.loads(settings.read_bytes())["hooks"]["PreToolUse"]
+                self.assertEqual(len(entries), 2)
+                self.assertEqual(entries[1], {"matcher": "Bash|PowerShell", "hooks": [handler]})
+
+    def test_equivalent_simple_matchers_are_not_duplicated(self):
+        for matcher in ("^(?:PowerShell|Bash)$", "^Bash$|^PowerShell$",
+                        "Bash|Edit|PowerShell", "Bash, PowerShell"):
+            with self.subTest(matcher=matcher), tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                self._write_entry(settings, matcher, {
+                    "type": "command", "command": sys.executable, "args": [str(HOOK_SCRIPT)]})
+                before = settings.read_bytes()
+                proc = self._run_install(settings)
+                self.assertIn("already installed", proc.stdout)
+                self.assertEqual(settings.read_bytes(), before)
+
     def test_legacy_string_registration_is_migrated_to_exec_form(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = Path(tmp) / "settings.json"
-            legacy = "%s %s" % (sys.executable, str(HOOK_SCRIPT))
-            self._write_entry(settings, "Bash|PowerShell",
-                              {"type": "command", "command": legacy})
-            proc = self._run_install(settings)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("migrated", proc.stdout)
-            data = json.loads(settings.read_text(encoding="utf-8"))
-            entries = data["hooks"]["PreToolUse"]
-            self.assertEqual(len(entries), 1)
-            handler = entries[0]["hooks"][0]
-            self.assertEqual(handler["command"], sys.executable)
-            self.assertEqual(os.path.normcase(os.path.normpath(
-                handler["args"][0])),
-                os.path.normcase(os.path.normpath(str(HOOK_SCRIPT))))
+        for folder in ("plain", "with spaces", "cash$HOME"):
+            with tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                script = Path(tmp).resolve() / folder / HOOK_SCRIPT.name
+                script.parent.mkdir()
+                shutil.copyfile(HOOK_SCRIPT, script)
+                argv = [sys.executable, str(script)]
+                # Windows installers used mandatory then optional double quotes.
+                commands = (['"%s" "%s"' % tuple(argv), subprocess.list2cmdline(argv)]
+                            if os.name == "nt" else [shlex.join(argv)])
+                options = {"timeout": 7, "statusMessage": "Checking command", "onFailure": "block"}
+                for command in commands:
+                    with self.subTest(command=command):
+                        self._write_entry(settings, "Bash|PowerShell", {
+                            "type": "command", "command": command, **options})
+                        before = settings.read_bytes()
+                        proc = self._run_install(settings, script)
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        self.assertIn("migrated", proc.stdout)
+                        self.assertEqual(settings.with_suffix(".json.bak").read_bytes(), before)
+                        after = settings.read_bytes()
+                        entries = json.loads(after)["hooks"]["PreToolUse"]
+                        self.assertEqual(len(entries), 1)
+                        self.assertEqual(entries[0]["hooks"], [{
+                            "type": "command", "command": sys.executable,
+                            "args": [str(script)], **options}])
+                        self.assertIn("already installed", self._run_install(settings, script).stdout)
+                        self.assertEqual(settings.read_bytes(), after)
 
 
 def _find_git_bash():
@@ -1253,11 +1405,14 @@ class TestRealLaunchThroughRegistration(unittest.TestCase):
 
     @staticmethod
     def _install_entry(tmp):
+        script = Path(tmp) / "literal $HOME" / HOOK_SCRIPT.name
+        script.parent.mkdir()
+        shutil.copyfile(HOOK_SCRIPT, script)
         settings = Path(tmp) / "settings.json"
         proc = subprocess.run(
             [sys.executable, str(HOOK_SCRIPT), "--install",
              "--settings", str(settings),
-             "--script-path", str(HOOK_SCRIPT)],
+             "--script-path", str(script)],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace")
         assert proc.returncode == 0, proc.stderr
@@ -1298,11 +1453,9 @@ class TestRealLaunchThroughRegistration(unittest.TestCase):
             self.skipTest("Git Bash not installed")
         with tempfile.TemporaryDirectory() as tmp:
             handler = self._install_entry(tmp)
-            # Claude Code on Windows launches hook commands through Git
-            # Bash; the exec form gives it the argv words directly, so
-            # the Windows path is never shell-parsed (backslash-eating).
-            argv = [git_bash, "--noprofile", "--norc", "-c",
-                    '"%s" "%s"' % (handler["command"], handler["args"][0])]
+            # Forward the exec-form argv unchanged, including a literal $HOME.
+            argv = [git_bash, "--noprofile", "--norc", "-c", 'exec "$@"',
+                    "hook", handler["command"], *handler["args"]]
             proc = self._launch(argv, self._event("rm -rf /tmp/x"))
             self.assertEqual(proc.returncode, 2, proc.stderr)
             self.assertIn(b"BLOCKED", proc.stderr)

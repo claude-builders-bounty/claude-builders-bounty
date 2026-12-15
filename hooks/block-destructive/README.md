@@ -61,11 +61,19 @@ settings directory on its own.
 (`command` = the Python executable, `args` = `[the script path]`, per the
 [hook command fields](https://code.claude.com/docs/en/hooks)): the path is
 never embedded in one command string, so no shell (Git Bash on Windows, the
-default hook shell) can re-parse or eat its backslashes. It is idempotent -
-an existing entry is recognised by an exact comparison of executable,
-arguments and synchronous mode (not by substring), a legacy single-string
-registration is migrated in place to the exec form, and other settings,
-hooks and a `settings.json.bak` copy are kept.
+default hook shell) can re-parse or eat its backslashes.
+
+Running the installer again leaves a matching synchronous handler unchanged.
+A background handler (`async` or
+`asyncRewake`) or one with an `if` condition cannot provide full coverage.
+The installer checks the executable, arguments and both case-sensitive
+tool names. It recognises simple lists, wildcards, omitted matchers and
+anchored alternatives such as `^(Bash|PowerShell)$`. For more complex
+regular expressions it may add a separate registration.
+
+The installer migrates older single-string registrations in place, keeping
+handler options such as `timeout`, `statusMessage` and `onFailure`. It backs
+up existing settings to `settings.json.bak` before writing changes.
 
 To install it for a single project instead, point `--settings` at the project
 file (and `--script-path` at wherever you keep the script):
@@ -116,15 +124,15 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 180 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 195 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
 cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
 `eval`, `xargs`, `docker exec`, heredocs), multiline commands (the C1
 regression: a plain newline must never disable the check), SQL comments,
-quoted literals, dollar quoting and client-dependent `#` comments, SQL
-argument values that start with a dash, `git push -o` option values
+quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
+query flags and SQL values that start with a dash, `git push -o` option values
 (including attached values with dashes), PowerShell script blocks
 (command position vs. data/assignment) and `-Recurse:$true` switches, bash
 loop headers as data, the hook protocol end-to-end (stdin JSON, exit codes,
@@ -174,7 +182,10 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   typed straight into the shell (`drop table x`, `delete from t`); SQL hidden
   in files, scripts, or piped into unlisted clients is out of scope. Dialect
   details are client-dependent (`#` is a comment only for the MySQL family,
-  dollar quoting only for PostgreSQL); other clients get the common subset.
+  dollar quoting only for PostgreSQL). The hook recognises common client
+  flags including `psql -c` / `--command` and `mysql -e` / `--execute`,
+  with attached or separate arguments. Other clients use a shared subset
+  of options. Unusual options and dynamically constructed SQL can be missed.
 - A bare `truncate` command with any flag-like argument is treated as the
   coreutils utility, not as SQL (`truncate --help`, `truncate -s 1M img`
   pass; `TRUNCATE(x, d)` inside a client query is the numeric function).
@@ -184,11 +195,11 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   executed SQL.
 - Deletions indirected through pipes (`ls -R | xargs rm`) are not tracked
   across pipeline segments.
-- PowerShell script blocks are analysed when they open a command position
-  (after `if`/`foreach`/`switch`, `&`, a pipeline, a line start) or follow an
-  invoking cmdlet (`Where-Object`, `ForEach-Object`, ...); a block that is
-  only assigned or passed to a non-invoking cmdlet (`Write-Output { ... }`)
-  is data. An exotic invoker outside the small built-in list would be missed.
+- PowerShell checks cover control flow, literal blocks called with `&`,
+  dot sourcing or `.Invoke()`, and common cmdlets such as
+  `ForEach-Object -Process` and `Where-Object -FilterScript`. Blocks passed
+  to `Write-Output` or stored in a variable are data. The hook cannot
+  follow a variable to a later invocation or resolve custom invokers.
 - Option values that swallow the following command are a known limit of
   every wrapper scan: `sudo --user=root rm -rf demo` and a command placed
   right after a heredoc/here-string delimiter can pass (documented, distinct
