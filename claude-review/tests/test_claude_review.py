@@ -282,7 +282,8 @@ class TestStructuredValidation(unittest.TestCase):
 
     def test_technical_punctuation_inside_sentences(self):
         for sentence in ("Fixes app.js.", "Uses Python 3.12.", "Checks app.render.js.",
-                         "Calls handlers[index]().",
+                         "Calls handlers[index]().", "Ships version 1.2.3.",
+                         "See https://example.com/a.B?x=1.",
                          "See https://example.com/a?b=1.", "Calls RequestsCookieJar.popitem()."):
             with self.subTest(sentence=sentence):
                 summary = [sentence, "Tests pass."]
@@ -290,6 +291,7 @@ class TestStructuredValidation(unittest.TestCase):
 
     def test_rejects_short_or_packed_sentences(self):
         for sentence in ("Retry.", "A .", "One change!Two more.", "Is this?Yes indeed.",
+                         "(Cache invalidated.) Tests pass.", "Try i.e. something here.",
                          "See https://example.com/a?b=1. Another sentence."):
             with self.subTest(sentence=sentence):
                 summary = [sentence, "Tests pass."]
@@ -310,6 +312,16 @@ class TestStructuredValidation(unittest.TestCase):
                     with self.assertRaises(mod.ValidationError):
                         mod.parse_model_output(payload)
 
+    def test_rejects_inline_links_and_email_autolinks(self):
+        for risk in ("[risk]()", "See [risk]()", "[risk](url)", "<123@example.com>"):
+            with self.subTest(risk=risk), self.assertRaises(mod.ValidationError):
+                mod.parse_model_output(json.dumps(dict(VALID_REVIEW, risks=[risk])))
+
+    def test_indexed_call_survives_parsing_and_rendering(self):
+        payload = json.dumps(dict(VALID_REVIEW, risks=["handlers[index]()"]))
+        review = mod.parse_model_output(payload)
+        self.assertIn("- handlers[index]()", mod.render_markdown(review).splitlines())
+
     def test_sentences_cannot_combine_into_a_link_definition(self):
         summary = ["[Changes follow.", "More changes]: https://example.com."]
         with self.assertRaises(mod.ValidationError):
@@ -325,14 +337,13 @@ class TestStructuredValidation(unittest.TestCase):
         self.assertTrue(mod.validate_structured(review))
 
     def test_confidence_enum(self):
-        for bad in ("Mediumish", "high-ish", "", None, 5):
+        for bad in ("Mediumish", "high-ish", "", None, 5, "medium", " Low ",
+                    "\nHigh\t", "\u2028Medium\u2029"):
             review = dict(VALID_REVIEW, confidence=bad)
             self.assertTrue(mod.validate_structured(review), bad)
-        self.assertEqual(mod.validate_structured(
-            dict(VALID_REVIEW, confidence="medium")), [])
-        self.assertEqual(
-            mod.normalize_structured(dict(VALID_REVIEW, confidence="medium"))["confidence"],
-            "Medium")
+        for value in ("Low", "Medium", "High"):
+            payload = json.dumps(dict(VALID_REVIEW, confidence=value))
+            self.assertEqual(mod.parse_model_output(payload)["confidence"], value)
 
     def test_extract_json_accepts_only_bare_object(self):
         self.assertEqual(mod.extract_json_object('{"a": 1}'), {"a": 1})
@@ -440,6 +451,15 @@ class TestGenerateReview(unittest.TestCase):
         self.assertEqual(fake.call_count, 2)
         self.assertIn("IMPORTANT", fake.call_args_list[1][0][0])
 
+    def test_retries_four_sentences_packed_in_two_entries(self):
+        for summary in (['"Cache invalidated." Tests pass.', '"Build completed." Docs follow.'],
+                        ["Cache changes.Tests pass.", "Build completes.Docs follow."]):
+            bad = json.dumps(dict(VALID_REVIEW, summary=summary))
+            with self.subTest(summary=summary), mock.patch.object(
+                    mod, "run_anthropic_api", side_effect=[bad, json.dumps(VALID_REVIEW)]) as fake:
+                self.assertEqual(mod.generate_review("prompt", "api", None, 10), VALID_REVIEW)
+                self.assertEqual(fake.call_count, 2)
+
     def test_two_failures_raise(self):
         bad = "not json"
         with mock.patch.object(mod, "run_anthropic_api",
@@ -517,7 +537,7 @@ class TestPosting(unittest.TestCase):
         patch.assert_not_called()
 
     def test_updates_existing_comment(self):
-        comments = [{"id": 42, "body": "hi\n" + mod.COMMENT_MARKER,
+        comments = [{"id": 42, "body": mod.COMMENT_MARKER + "\nolder",
                      "user": {"login": "bot"}}]
         with mock.patch.object(mod, "api_get_json",
                                side_effect=[{"login": "bot"}, comments]), \
@@ -532,7 +552,7 @@ class TestPosting(unittest.TestCase):
         self.assertIn(mod.COMMENT_MARKER, patch.call_args[0][1]["body"])
 
     def test_never_patches_foreign_authors_comment(self):
-        comments = [{"id": 41, "body": "hi " + mod.COMMENT_MARKER,
+        comments = [{"id": 41, "body": mod.COMMENT_MARKER + "\nolder",
                      "user": {"login": "someone-else"}}]
         with mock.patch.object(mod, "api_get_json",
                                side_effect=[{"login": "bot"}, comments]), \
@@ -547,9 +567,9 @@ class TestPosting(unittest.TestCase):
     @mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": "github-actions[bot]"})
     def test_explicit_actions_identity_skips_user_lookup(self):
         comments = [
-            {"id": 41, "body": mod.COMMENT_MARKER + " older",
+            {"id": 41, "body": mod.COMMENT_MARKER + "\nolder",
              "user": {"login": "someone-else"}},
-            {"id": 42, "body": "x " + mod.COMMENT_MARKER,
+            {"id": 42, "body": mod.COMMENT_MARKER + "\nolder",
              "user": {"login": "github-actions[bot]"}},
         ]
         with mock.patch.object(mod, "api_get_json", return_value=comments) as get, \
@@ -562,6 +582,27 @@ class TestPosting(unittest.TestCase):
         self.assertFalse(created)
         self.assertIn("/issues/comments/42", patch.call_args[0][0])
         post.assert_not_called()
+
+    @mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": "github-actions[bot]"})
+    def test_same_bot_quoted_marker_is_never_the_review(self):
+        bot = {"login": "github-actions[bot]"}
+        example = {"id": 40, "body": "Docs example: " + mod.COMMENT_MARKER, "user": bot}
+        review = {"id": 42, "body": mod.COMMENT_MARKER + "\nolder", "user": bot}
+        for comments in ([example, review], [example]):
+            with self.subTest(comments=comments), \
+                 mock.patch.object(mod, "api_get_json", return_value=comments), \
+                 mock.patch.object(mod, "api_post_json", return_value={}) as post, \
+                 mock.patch.object(mod, "api_patch_json", return_value={}) as patch:
+                _, created = mod.post_review_comment("o", "r", 1, "body")
+                if review in comments:
+                    self.assertFalse(created)
+                    patch.assert_called_once_with("https://api.github.com/repos/o/r/issues/comments/42",
+                                                  {"body": mod.COMMENT_MARKER + "\nbody"})
+                    post.assert_not_called()
+                else:
+                    self.assertTrue(created)
+                    post.assert_called_once()
+                    patch.assert_not_called()
 
     def test_user_lookup_403_does_not_infer_identity_or_post(self):
         for code, body in ((403, b"rate limit"), (502, b"upstream HTTP 403")):
@@ -582,9 +623,9 @@ class TestPosting(unittest.TestCase):
 
     def test_updates_own_comment_not_a_foreign_one(self):
         comments = [
-            {"id": 41, "body": mod.COMMENT_MARKER + " older",
+            {"id": 41, "body": mod.COMMENT_MARKER + "\nolder",
              "user": {"login": "someone-else"}},
-            {"id": 42, "body": "x " + mod.COMMENT_MARKER,
+            {"id": 42, "body": mod.COMMENT_MARKER + "\nolder",
              "user": {"login": "bot"}},
         ]
         with mock.patch.object(mod, "api_get_json",

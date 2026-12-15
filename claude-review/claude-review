@@ -671,8 +671,9 @@ def extract_json_object(text):
 # Blank glyphs outside Unicode's control and format categories.
 _INVISIBLE_CODEPOINTS = frozenset((0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0))
 _BLOCK_PREFIX = re.compile(r"^(?:[#>]|[-*+]\s|\d+[.)]\s|\[[ xX]\]\s)")
-_HTML = re.compile(r"<[A-Za-z/!?]|&(?:#(?:[xX][\da-fA-F]+|\d+)|[A-Za-z]\w*);")
-_LINK = re.compile(r"!\[|\]\((?!\))|^\[.*?\]:")
+_HTML = re.compile(r"<[A-Za-z/!?]|<[^<>\s@]+@[^<>\s@]+>|&(?:#(?:[xX][\da-fA-F]+|\d+)|[A-Za-z]\w*);")
+# Allow indexed calls like handlers[index](), but reject standalone [label]().
+_LINK = re.compile(r"!\[|\]\((?!\))|^\[.*?\]:|(?<![A-Za-z0-9_$])\[[^\[\]]*\]\(\)")
 
 _EXPECTED_KEYS = ("summary", "risks", "suggestions", "confidence")
 
@@ -764,11 +765,12 @@ def validate_structured(review):
             # A dot within a token is normal in filenames, identifiers and
             # versions. Check whitespace boundaries before masking URLs so
             # a URL ending a sentence cannot hide a second sentence.
-            if re.search(r"[.!?]\s", sentence):
+            if re.search(r"""[.!?]["'”’»)\]}]*\s""", sentence):
                 problems.append("%s contains more than one sentence or an abbreviation" % label)
                 break
             without_urls = re.sub(r"\bhttps?://\S+", "URL", sentence[:-1], flags=re.I)
-            if re.search(r"[!?]", without_urls):
+            # Also catch sentences joined without a space, e.g. "changes.Tests".
+            if re.search(r"[!?]|\.[A-Z]", without_urls):
                 problems.append("%s contains internal sentence punctuation" % label)
                 break
         else:
@@ -783,7 +785,7 @@ def validate_structured(review):
             break
 
     confidence = review.get("confidence")
-    if not isinstance(confidence, str) or confidence.strip().title() not in CONFIDENCE_VALUES:
+    if not isinstance(confidence, str) or confidence not in CONFIDENCE_VALUES:
         problems.append(
             "'confidence' must be exactly one of: %s"
             % ", ".join(repr(v) for v in CONFIDENCE_VALUES))
@@ -796,7 +798,7 @@ def normalize_structured(review):
         "summary": [sentence.strip() for sentence in review["summary"]],
         "risks": [item.strip() for item in review["risks"]],
         "suggestions": [item.strip() for item in review["suggestions"]],
-        "confidence": review["confidence"].strip().title(),
+        "confidence": review["confidence"],
     }
 
 
@@ -972,7 +974,8 @@ def find_existing_review_comment(owner, repo, number):
         for comment in comments:
             if not isinstance(comment, dict):
                 continue
-            if COMMENT_MARKER not in (comment.get("body") or ""):
+            first_line = (comment.get("body") or "").partition("\n")[0]
+            if first_line.rstrip("\r") != COMMENT_MARKER:
                 continue
             author = (comment.get("user") or {}).get("login")
             if author == login:
