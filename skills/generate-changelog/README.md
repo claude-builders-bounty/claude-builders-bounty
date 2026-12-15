@@ -39,25 +39,32 @@ the draft before updating the changelog.
 
 Preview the generated section with `--stdout`. It omits the existing file.
 When writing, the script looks for a line containing exactly `# Changelog`.
-It inserts a new version after the introduction, before the first `## `
+It inserts a new version after the introduction, before the first level-two
 heading or the final reference definitions.
 
 A matching section is **replaced in place, including manual notes**.
 For example, `--version 1.2` matches `## 1.2` and `## [1.2]`, with an optional
 suffix beginning with ` - ` (usually a date). The same rules apply to
 the default `Unreleased`. Brackets are retained. Replacement ends at the
-next `## ` heading or the end of the file. In the last section, the first
-link definition such as `[1.2]: URL`
-and everything after it are kept. Matching is line based, so heading-like
-lines inside code blocks count too. The first line sets LF or CRLF for
-the merged file.
+next level-two heading or the end of the file. In the last section, the
+first link definition such as `[1.2]: URL` and everything after it are kept.
+The first line sets LF or CRLF for the merged file.
 
-Missing headers and duplicate matches stop the merge. `--force` replaces
-the **entire file**. Directories, symlinks and other non-regular targets
-are rejected even with `--force`. The script writes a temporary file beside
-the destination, copies existing permission bits where supported and
-renames it into place. A failed `git log`, an empty range or a range with
-no visible entries leaves the destination untouched.
+Use top-level `##` headings with up to three leading spaces and spaces or
+tabs before the title. The line parser ignores headings and link definitions
+inside top-level code fences made of backticks or tildes. It does not parse
+nested Markdown containers or HTML. Missing headers, duplicate matches,
+unclosed fences and possible Setext headings stop the merge. A line of
+hyphens or equals signs immediately below text can look like a Setext
+underline. Leave a blank line before a horizontal rule.
+
+`--force` replaces the **entire file**. Directories, symlinks and other
+non-regular targets are rejected even with `--force`. The script writes a
+temporary file beside the destination, copies existing permission bits
+where supported and renames it into place. On Windows the replacement can
+inherit the directory's permissions and lose custom file ACLs. A failed
+`git log`, an empty range or a range with no visible entries leaves the
+destination untouched.
 
 ## Usage
 
@@ -73,12 +80,15 @@ bash changelog.sh --to v2.0.0     # range ends AT tag v2.0.0 (base = previous ta
 | `--from <ref>` | most recent tag reachable from `--to` | start ref, exclusive |
 | `--to <ref>` | `HEAD` | end ref; a tag such as `v2.0.0` or `refs/tags/v2.0.0` defaults to the previous tag as base |
 | `--first-parent` | off | follow only the first parent (tag discovery + history) |
-| `--version <name>` | `Unreleased` | version label in the header |
+| `--version <name>` | `Unreleased` | version label, trimmed of surrounding whitespace and required to be nonblank |
 | `-o, --output <file>` | `./CHANGELOG.md` | output path |
 | `--stdout` | off | print the draft without updating the destination |
 | `--force` | off | overwrite the output file instead of merging |
 | `--include-merges` | off | include merge commits (always under "Changed") |
 | `--include-chore` | off | include chore/ci/build/test/style commits under "Other" |
+
+Option values starting with a dash are rejected. For a filename such as
+`-file.md`, use `-o ./-file.md`.
 
 ## How commits are categorized
 
@@ -136,6 +146,15 @@ handling and the edge cases above. The symlink and mode checks report
 
 ```bash
 bash tests/run-tests.sh
+```
+
+To include the signed-commit check against the sample, point `REQUESTS_REPO`
+at a full local clone of Requests. The test enables `log.showSignature` in a
+temporary clone and compares the generated Markdown with the sample,
+allowing for the generation date.
+
+```bash
+REQUESTS_REPO=/path/to/requests bash tests/run-tests.sh
 ```
 
 ## Sample

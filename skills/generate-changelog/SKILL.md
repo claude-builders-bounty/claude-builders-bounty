@@ -56,19 +56,23 @@ Then `/generate-changelog` is available in that project.
 
 Check the target section before writing. The preview only shows the draft.
 A merge requires an exact `# Changelog` line. New versions go after the
-introduction, before the first `## ` heading or final link definitions.
+introduction, before the first level-two heading or final link definitions.
 
 The script replaces **all notes in the matching section**, including
 manual edits. It recognizes `## Unreleased`, `## [Unreleased]` and the same
 forms for a supplied version. Any suffix starting with ` - ` is allowed.
-The section ends at the next `## ` heading or end of file. A final block from
-the first `[label]: URL` definition in the last section is kept. Matching
-is line based, including inside code blocks.
+The section ends at the next level-two heading or end of file. A final
+block from the first `[label]: URL` definition in the last section is kept.
+Top-level `##` headings may have up to three leading spaces and spaces or
+tabs before the title. Headings and references inside top-level backtick
+or tilde code fences are ignored.
 
-Missing headers and duplicate matches stop a merge. Use `--force` only
+Missing headers, duplicate matches, possible Setext headings and unclosed
+code fences stop a merge. Use `--force` only
 when the user explicitly wants to replace the entire file. Symlinks and
 other non-regular targets are rejected. The script renames a temporary
-file into place after generation succeeds.
+file into place after generation succeeds. Custom Windows file ACLs can
+be lost during replacement.
 
 ## Options worth knowing
 

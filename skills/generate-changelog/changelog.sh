@@ -65,7 +65,10 @@ while [ $# -gt 0 ]; do
       case "$1" in
         --from)      FROM_REF="$2" ;;
         --to)        TO_REF="$2" ;;
-        --version)   VERSION="$2" ;;
+        --version)
+          VERSION="${2#"${2%%[![:space:]]*}"}"
+          VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
+          [ -n "$VERSION" ] || die "$1 needs a value" ;;
         -o|--output) OUT_FILE="$2" ;;
       esac
       shift 2 ;;
@@ -198,7 +201,8 @@ cleanup() {
   if [ -n "$tmp_file" ]; then rm -f -- "$tmp_file"; fi
 }
 trap cleanup EXIT
-git log --reverse ${LOG_OPTS[@]+"${LOG_OPTS[@]}"} \
+# Signature diagnostics would otherwise precede the hash in signed records.
+git log --no-show-signature --reverse ${LOG_OPTS[@]+"${LOG_OPTS[@]}"} \
   --pretty=format:"%h%x00%s%x00%b%x00%p%x00" "$RANGE" -- > "$log_file" \
   || die "git log failed for $RANGE"
 
@@ -341,25 +345,44 @@ merge_changelog() {
     {
       if (sub(/\r$/, "") && FNR == 1) cr = "\r"
       lines[FNR] = $0
+      # Inspect top-level Markdown without altering the original lines.
+      line = $0
+      sub(/^ ? ? ?/, "", line)
+      if (fence != "") {
+        # Same marker, at least the opening length, no trailing text.
+        if (index(line, fence) == 1 && line ~ /^(`+|~+)[ \t]*$/) fence = ""
+        next
+      }
+      if (match(line, /^(```+|~~~+)/)) {
+        marker = substr(line, 1, RLENGTH)
+        if (substr(marker, 1, 1) == "~" || !index(substr(line, RLENGTH + 1), "`")) {
+          fence = marker
+          next
+        }
+      }
       if (!header && $0 == "# Changelog") header = FNR
       if (!header) next
-      if (/^## /) {
+      # An underline could start another release. Never discard it as notes.
+      if (FNR > header + 1 && line ~ /^(=+|-+)[ \t]*$/ && lines[FNR - 1] ~ /[^ \t]/)
+        ambiguous = 1
+      if (line ~ /^##([ \t]|$)/) {
+        sub(/^##[ \t]+/, "## ", line)
         if (!first) first = FNR
         if (start && !stop) stop = FNR
         refs = 0
         version = ENVIRON["VERSION"]
-        if (matches($0, "## " version) || matches($0, "## [" version "]")) {
+        if (matches(line, "## " version) || matches(line, "## [" version "]")) {
           if (start) { duplicate = 1; next }
           start = FNR
-          if (matches($0, "## [" version "]"))
+          if (matches(line, "## [" version "]"))
             draft[1] = "## [" version "]" substr(draft[1], length(version) + 4)
         }
       }
       # Keep the reference block after the last release, including titles.
-      if (!refs && /^ ? ? ?\[[^]]+\]:/) refs = FNR
+      if (!refs && line ~ /^\[[^]]+\]:/) refs = FNR
     }
     END {
-      if (!header || duplicate) exit 1
+      if (!header || duplicate || ambiguous || fence != "") exit 1
       ORS = cr "\n"
       end = FNR + 1
       if (!refs) refs = end
@@ -380,7 +403,7 @@ if [ ! -f "$OUT_FILE" ] || [ "$FORCE" -eq 1 ]; then
   printf '# Changelog\n\n%s\n' "$section" > "$tmp_file"
 else
   merge_changelog > "$tmp_file" \
-    || die "refusing to overwrite '$OUT_FILE': check '# Changelog', duplicate version headings and file access"
+    || die "refusing to overwrite '$OUT_FILE': check '# Changelog', duplicate headings, Setext underlines, unclosed code fences and file access"
 fi
 
 if [ -f "$OUT_FILE" ]; then

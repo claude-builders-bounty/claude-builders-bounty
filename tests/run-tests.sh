@@ -12,6 +12,11 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CHANGELOG_SH="${SCRIPT_DIR}/../skills/generate-changelog/changelog.sh"
 
+REQUESTS_REPO="${REQUESTS_REPO:-}"
+if [ -n "$REQUESTS_REPO" ]; then
+  REQUESTS_REPO="$(cd "$REQUESTS_REPO" && pwd)" || exit 1
+fi
+
 PASS=0
 FAIL=0
 TMPROOT=""
@@ -383,6 +388,123 @@ check "shallow clone warning" "$(contains "$OUT" 'shallow clone detected' && con
 git -C "$TMPROOT/shallow" worktree add -q --detach "$TMPROOT/linked" HEAD
 run_cl "$TMPROOT/linked" --stdout
 check "shallow linked worktree warning" "$(contains "$OUT" 'shallow clone detected' && contains "$OUT" 'main only'; echo $?)"
+
+# --------------------------------------------------------------------------
+# 16. Markdown examples, release boundaries and ambiguous input
+# --------------------------------------------------------------------------
+R="$(new_repo markdown)"
+commit "$R" 'fix: release patch'
+file="$R/CHANGELOG.md"
+cat > "$file" <<'MD'
+# Changelog
+
+## 1.0
+
+Old docs
+
+~~~md
+## Unreleased
+Example
+~~~
+
+REAL NOTES OF 1.0
+
+## 0.9
+Older
+MD
+sed -n '/^## 1.0/,$p' "$file" > "$R/history"
+run_cl "$R"
+check "tilde example preserves entire release history" "$([ "$RC" -eq 0 ] && grep -q 'release patch' "$file" && sed -n '/^## 1.0/,$p' "$file" | cmp -s - "$R/history"; echo $?)"
+
+cat > "$R/intro" <<'MD'
+# Changelog
+
+```md
+## Unreleased
+Example
+```
+
+REAL INTRO
+
+MD
+cat "$R/intro" > "$file"
+printf '## 1.0\nOld\n' >> "$file"
+run_cl "$R"
+check "backtick example remains in preamble" "$([ "$RC" -eq 0 ] && sed '/^## Unreleased - /,$d' "$file" | cmp -s - "$R/intro" && grep -q 'release patch' "$file"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R"
+check "fenced examples survive repeated merges" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+cat > "$file" <<'MD'
+# Changelog
+
+## Unreleased
+   ````md
+```
+~~~~
+```` text
+## Unreleased
+[example]: fake
+---
+  `````
+Draft
+
+[real]: keep
+MD
+run_cl "$R"
+check "only a matching fence closes code and real references survive" "$([ "$RC" -eq 0 ] && grep -q 'release patch' "$file" && grep -q '^\[real\]: keep$' "$file" && ! grep -Eq 'fake|Draft|```' "$file"; echo $?)"
+
+for heading in '  ## [1.0]' $'##\t[1.0]' '   ##   [1.0]'; do
+  printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$heading" > "$file"
+  tail -n 5 "$file" > "$R/history"
+  run_cl "$R"
+  check "keep release starting with $heading" "$([ "$RC" -eq 0 ] && ! grep -q Draft "$file" && tail -n 5 "$file" | cmp -s - "$R/history"; echo $?)"
+  run_cl "$R" --version 1.0
+  check "replace $heading in place" "$([ "$RC" -eq 0 ] && grep -q '^## \[1.0\] - ' "$file" && ! grep -q 'REAL NOTES' "$file" && grep -q '^Old$' "$file"; echo $?)"
+done
+
+for boundary in $'[1.0]\n-----' $'[1.0]\n  ===' '~~~md'; do
+  printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\nREAL NOTES\n\n## 0.9\nOld\n' "$boundary" > "$file"
+  cp "$file" "$R/first"
+  run_cl "$R"
+  check "refuse ambiguous boundary without edits (${boundary##*$'\n'})" "$([ "$RC" -eq 1 ] && contains "$OUT" 'refusing to overwrite' && cmp -s "$file" "$R/first"; echo $?)"
+done
+run_cl "$R" --version '  ' --force
+check "blank version rejected before writing" "$([ "$RC" -eq 1 ] && contains "$OUT" 'needs a value' && cmp -s "$file" "$R/first"; echo $?)"
+
+# --------------------------------------------------------------------------
+# 17. Signature diagnostics must never become part of a hash
+# --------------------------------------------------------------------------
+R="$(new_repo signatures)"
+commit "$R" 'fix: signed entry'
+# An invalid signature triggers a diagnostic without needing a signing key.
+signed="$(git -C "$R" cat-file commit HEAD | sed '/^committer /a\
+gpgsig -----BEGIN PGP SIGNATURE-----\
+ invalid\
+ -----END PGP SIGNATURE-----
+' | git -C "$R" hash-object -w -t commit --stdin)"
+git -C "$R" config --local log.showSignature true
+run_cl "$R" --to "$signed" --stdout
+short="$(git -C "$R" rev-parse --short "$signed")"
+check "log.showSignature leaves hash intact" "$([ "$RC" -eq 0 ] && contains "$OUT" "signed entry (\`$short\`)"; echo $?)"
+
+# Optional full clone for the real sample. Keep the supplied repository read-only.
+if [ -n "$REQUESTS_REPO" ]; then
+  R="$TMPROOT/requests"
+  sample="$SCRIPT_DIR/../examples/CHANGELOG-requests-v2.34.0.sample.md"
+  if git clone -q --shared --no-checkout "$REQUESTS_REPO" "$R" &&
+     git -C "$R" config --local log.showSignature true &&
+     git -C "$R" config --local core.abbrev 8 &&
+     (cd "$R" && bash "$CHANGELOG_SH" --from v2.33.0 --to v2.34.0 --version 2.34.0 --stdout) > "$TMPROOT/actual" &&
+     sed -n '/^# Changelog$/,$p' "$sample" > "$TMPROOT/expected" &&
+     sed "s/^## 2\.34\.0 - $(date +%Y-%m-%d)$/## 2.34.0 - 2026-12-14/" "$TMPROOT/actual" | cmp -s - "$TMPROOT/expected"; then
+    ok "Requests sample with log.showSignature=true"
+  else
+    bad "Requests sample with log.showSignature=true"
+  fi
+else
+  printf 'SKIP set REQUESTS_REPO to test the real Requests sample\n'
+fi
 
 # --------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
