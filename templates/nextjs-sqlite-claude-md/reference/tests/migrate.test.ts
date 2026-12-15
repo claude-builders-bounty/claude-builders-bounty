@@ -48,6 +48,9 @@ it("scopes create, list and lookup to the verified user", () => {
   const [alice, bob] = accounts;
   const row = alice.projects.create("Alice's project");
   expect(row.user_id).toBe(alice.userId);
+  // SQLite implements ON DELETE RESTRICT with a trigger.
+  expect(() => db.prepare("DELETE FROM users WHERE id = ?").run(alice.userId))
+    .toThrow(expect.objectContaining({ code: "SQLITE_CONSTRAINT_TRIGGER" }));
   expect(alice.projects.get(row.id)).toEqual(row);
   expect(alice.projects.list()).toEqual([row]);
   expect(bob.projects.list()).toEqual([]);
