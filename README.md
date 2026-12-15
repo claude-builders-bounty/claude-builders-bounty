@@ -46,7 +46,7 @@ You're in the right place.
 ## Community
 
 - 🐦 X: [@ClaudeBounty](https://x.com/ClaudeBounty)
-- 📧 Contact: claudebounty@gmail.com
+- 📧 Contact: 
 
 ---
 
