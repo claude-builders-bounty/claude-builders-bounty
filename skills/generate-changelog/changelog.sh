@@ -4,10 +4,10 @@
 #
 # Parses Conventional Commits (type, scope, "!" breaking marker, BREAKING
 # CHANGE footer) with a keyword fallback for plain commit messages. The
-# output follows the Keep a Changelog format (Added / Fixed / Changed /
+# output is inspired by Keep a Changelog (Added / Fixed / Changed /
 # Removed, plus a Breaking changes section).
 #
-# Dependencies: bash >= 3.2, git, coreutils (date, tr, mv).
+# Dependencies: bash >= 3.2, git, awk, date, tr, mktemp, chmod, stat, rm, mv.
 #
 set -euo pipefail
 
@@ -48,10 +48,9 @@ Options:
   --include-chore     Include chore/ci/build/test/style commits (under "Other").
   -h, --help          Show this help.
 
-Existing changelogs are preserved: the section for --version is replaced
-(older releases are kept). If the target file exists but does not look
-like a changelog, the script refuses to write unless --force is given.
-The file is written atomically (temp file + rename).
+A matching ## version or ## [version] section (including manual notes)
+is replaced in place. New versions go after the introduction. No entries
+means no write. Use --force only to replace the entire regular file.
 USAGE
 }
 
@@ -59,10 +58,17 @@ die() { echo "changelog.sh: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --from)           FROM_REF="${2:?--from needs a value}"; shift 2 ;;
-    --to)             TO_REF="${2:?--to needs a value}"; shift 2 ;;
-    --version)        VERSION="${2:?--version needs a value}"; shift 2 ;;
-    -o|--output)      OUT_FILE="${2:?--output needs a value}"; shift 2 ;;
+    --from|--to|--version|-o|--output)
+      case "${2-}" in
+        ""|-*|*$'\n'*|*$'\r'*) die "$1 needs a value" ;;
+      esac
+      case "$1" in
+        --from)      FROM_REF="$2" ;;
+        --to)        TO_REF="$2" ;;
+        --version)   VERSION="$2" ;;
+        -o|--output) OUT_FILE="$2" ;;
+      esac
+      shift 2 ;;
     --stdout)         STDOUT_ONLY=1; shift ;;
     --force)          FORCE=1; shift ;;
     --include-merges) INCLUDE_MERGES=1; shift ;;
@@ -77,8 +83,11 @@ git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-GIT_DIR_PATH="$(git rev-parse --absolute-git-dir 2>/dev/null || git rev-parse --git-dir)"
-if [ -f "${GIT_DIR_PATH}/shallow" ]; then
+if [[ "$STDOUT_ONLY" == 0 && ( -L "$OUT_FILE" || ( -e "$OUT_FILE" && ! -f "$OUT_FILE" ) ) ]]; then
+  die "output must be a regular file: '$OUT_FILE'"
+fi
+
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
   echo "changelog.sh: warning: shallow clone detected - history may be incomplete." >&2
   echo "changelog.sh: warning: run 'git fetch --unshallow' (or deepen with 'git fetch --depth=<n>') for a complete changelog." >&2
 fi
@@ -97,7 +106,7 @@ if [ -z "$FROM_REF" ]; then
   # If --to names a tag itself, describe from its parent so the range
   # ends AT that tag (base = previous tag). Exact tag-name match only:
   # rev-parse would also resolve "refs/tags/v1^"-style peeling.
-  if [ -n "$(git tag --list "$TO_REF")" ]; then
+  if git show-ref --verify --quiet "refs/tags/${TO_REF#refs/tags/}"; then
     BASE_REF="${TO_REF}^"
   fi
   FROM_REF="$(git "${DESCRIBE_ARGS[@]}" "$BASE_REF" 2>/dev/null || true)"
@@ -130,6 +139,11 @@ commit_count=0
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
+# Store regular expressions outside [[ ... ]] for Bash 3.2's parser.
+prefix_re='^[A-Za-z][A-Za-z0-9_.-]*(\([^)]*\))?:[[:space:]]+(.+)$'
+subject_re='^([A-Za-z][A-Za-z0-9_.-]*)(\(([^)]*)\))?(!)?:[[:space:]]*(.+)$'
+breaking_re='^BREAKING[ -]CHANGE:'
+
 # Neutralize HTML tags/comments so subjects cannot break Markdown rendering.
 sanitize() {
   local s="$1"
@@ -144,7 +158,7 @@ classify_plain() {
   local text="$1"
   local word
   scope=""
-  if [[ "$text" =~ ^[A-Za-z][A-Za-z0-9_.-]*(\([^\)]*\))?:[[:space:]]+(.+)$ ]]; then
+  if [[ "$text" =~ $prefix_re ]]; then
     text="${BASH_REMATCH[2]}"
   fi
   word="${text%% *}"
@@ -168,16 +182,26 @@ body_is_breaking() {
   local body="$1"
   local line
   while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" =~ ^BREAKING[[:space:]-]CHANGE: ]]; then
+    if [[ "$line" =~ $breaking_re ]]; then
       return 0
     fi
   done <<<"$body"
   return 1
 }
 
-# Fields are NUL-separated (%x00) and read with read -d '': commit messages
-# cannot contain NUL, so \x1e/\x1f-in-body corruption and truncation are
-# impossible. Variables cannot hold NUL, hence the stream approach.
+# Check git's exit status before parsing even the first NUL-separated record.
+# Process substitution would silently accept partial output on failure.
+tmp_file=""
+log_file="$(mktemp "${TMPDIR:-/tmp}/changelog-log.XXXXXXXX")"
+cleanup() {
+  rm -f -- "$log_file"
+  if [ -n "$tmp_file" ]; then rm -f -- "$tmp_file"; fi
+}
+trap cleanup EXIT
+git log --reverse ${LOG_OPTS[@]+"${LOG_OPTS[@]}"} \
+  --pretty=format:"%h%x00%s%x00%b%x00%p%x00" "$RANGE" -- > "$log_file" \
+  || die "git log failed for $RANGE"
+
 while IFS= read -r -d '' hash \
    && IFS= read -r -d '' subject \
    && IFS= read -r -d '' body \
@@ -198,15 +222,15 @@ while IFS= read -r -d '' hash \
   if [ "$is_merge" -eq 1 ]; then
     # Merge commits always go under Changed (see --include-merges).
     category="Changed"
-  elif [[ "$subject" =~ ^([a-zA-Z]+)(\(([^\)]*)\))?(!)?:[[:space:]]*(.+)$ ]]; then
+  elif [[ "$subject" =~ $subject_re ]]; then
     ctype="$(lower "${BASH_REMATCH[1]}")"
+    if [ -n "${BASH_REMATCH[4]}" ]; then
+      is_breaking=1
+    fi
     case "$ctype" in
       feat|add|feature|features|fix|fixes|bugfix|remove|removes|delete|deletes|chore|ci|build|test|tests|style|perf|refactor|revert|docs|doc)
         scope="${BASH_REMATCH[3]}"
         desc="${BASH_REMATCH[5]}"
-        if [ -n "${BASH_REMATCH[4]}" ]; then
-          is_breaking=1
-        fi
         case "$ctype" in
           feat|add|feature|features)           category="Added" ;;
           fix|fixes|bugfix)                    category="Fixed" ;;
@@ -231,7 +255,7 @@ while IFS= read -r -d '' hash \
   safe_desc="$(sanitize "$desc")"
   entry="- "
   if [ -n "$scope" ]; then
-    entry+="**${scope}:** "
+    entry+="**$(sanitize "$scope"):** "
   fi
   entry+="${safe_desc} (\`${hash}\`)"
 
@@ -252,11 +276,15 @@ while IFS= read -r -d '' hash \
   if [ "$is_breaking" -eq 1 ]; then
     breaking+=("$entry")
   fi
-done < <(git log --reverse "${LOG_OPTS[@]}" "$RANGE" \
-           --pretty=format:"%h%x00%s%x00%b%x00%p%x00")
+done < "$log_file"
 
 if [ "$commit_count" -eq 0 ]; then
   echo "changelog.sh: no commits in range - nothing to do" >&2
+  exit 0
+fi
+if (( ${#added[@]} + ${#fixed[@]} + ${#changed[@]} + ${#removed[@]} +
+      ${#other[@]} + ${#breaking[@]} == 0 )); then
+  echo "changelog.sh: all commits filtered - nothing to do" >&2
   exit 0
 fi
 
@@ -295,54 +323,73 @@ if [ "$STDOUT_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# --- File output: never destroy previous releases -------------------------
-tmp_file="${OUT_FILE}.tmp.$$"
-trap 'rm -f "$tmp_file"' EXIT
+# Match literal labels (including dots and other regex metacharacters).
+# Read the draft on stdin so awk does not reinterpret backslashes in it.
+merge_changelog() {
+  local source="$OUT_FILE"
+  # A bare name like a=b would otherwise be an awk variable assignment.
+  case "$source" in
+    */*) ;;
+    *=*) source="./$source" ;;
+  esac
+  # Git Bash gawk otherwise strips CR before we can detect CRLF.
+  VERSION="$VERSION" awk -v BINMODE=3 '
+    function matches(text, label) {
+      return text == label || index(text, label " - ") == 1
+    }
+    FILENAME == "-" { draft[++size] = $0; next }
+    {
+      if (sub(/\r$/, "") && FNR == 1) cr = "\r"
+      lines[FNR] = $0
+      if (!header && $0 == "# Changelog") header = FNR
+      if (!header) next
+      if (/^## /) {
+        if (!first) first = FNR
+        if (start && !stop) stop = FNR
+        refs = 0
+        version = ENVIRON["VERSION"]
+        if (matches($0, "## " version) || matches($0, "## [" version "]")) {
+          if (start) { duplicate = 1; next }
+          start = FNR
+          if (matches($0, "## [" version "]"))
+            draft[1] = "## [" version "]" substr(draft[1], length(version) + 4)
+        }
+      }
+      # Keep the reference block after the last release, including titles.
+      if (!refs && /^ ? ? ?\[[^]]+\]:/) refs = FNR
+    }
+    END {
+      if (!header || duplicate) exit 1
+      ORS = cr "\n"
+      end = FNR + 1
+      if (!refs) refs = end
+      if (!first) first = refs
+      if (!start) start = stop = first
+      if (!stop) stop = refs
+      for (i = 1; i < start; i++) print lines[i]
+      if (lines[start - 1] != "") print ""
+      for (i = 1; i <= size; i++) print draft[i]
+      if (stop < end) print ""
+      for (i = stop; i < end; i++) print lines[i]
+    }
+  ' - "$source" <<< "$section"
+}
 
-if [ ! -f "$OUT_FILE" ]; then
-  printf '# Changelog\n\n%s\n' "$section" > "$tmp_file"
-elif [ "$FORCE" -eq 1 ]; then
+tmp_file="$(mktemp "${OUT_FILE}.tmp.XXXXXXXX")"
+if [ ! -f "$OUT_FILE" ] || [ "$FORCE" -eq 1 ]; then
   printf '# Changelog\n\n%s\n' "$section" > "$tmp_file"
 else
-  looks_like_changelog=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    if [ "$line" = "# Changelog" ]; then
-      looks_like_changelog=1
-      break
-    fi
-  done < "$OUT_FILE"
-  if [ "$looks_like_changelog" -ne 1 ]; then
-    die "refusing to overwrite '${OUT_FILE}': it exists but does not look like a changelog (no '# Changelog' header). Use --force to overwrite anyway."
-  fi
-
-  merged=""
-  in_version_section=0
-  inserted=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" == "## "* ]]; then
-      if [[ "$line" == "## ${VERSION} - "* || "$line" == "## ${VERSION}" ]]; then
-        in_version_section=1
-        continue
-      fi
-      in_version_section=0
-    fi
-    if [ "$in_version_section" -eq 1 ]; then
-      continue
-    fi
-    if [ "$inserted" -eq 0 ] && [ "$line" = "# Changelog" ]; then
-      merged+="# Changelog"$'\n\n'"${section}"$'\n'
-      inserted=1
-      continue
-    fi
-    merged+="${line}"$'\n'
-  done < "$OUT_FILE"
-  if [ "$inserted" -eq 0 ]; then
-    # No "# Changelog" header line found (should not happen): prepend.
-    merged="${section}"$'\n\n'"${merged}"
-  fi
-  printf '%s' "$merged" > "$tmp_file"
+  merge_changelog > "$tmp_file" \
+    || die "refusing to overwrite '$OUT_FILE': check '# Changelog', duplicate version headings and file access"
 fi
 
-mv "$tmp_file" "$OUT_FILE"
-trap - EXIT
+if [ -f "$OUT_FILE" ]; then
+  # GNU chmod supports --reference. BSD/macOS stat uses -f for the mode.
+  if ! chmod --reference="$OUT_FILE" "$tmp_file" 2>/dev/null; then
+    mode="$(stat -f '%Lp' "$OUT_FILE")"
+    chmod "$mode" "$tmp_file"
+  fi
+fi
+mv -- "$tmp_file" "$OUT_FILE"
+tmp_file=""
 echo "changelog.sh: wrote ${OUT_FILE} (${commit_count} commits, ${#breaking[@]} breaking)" >&2

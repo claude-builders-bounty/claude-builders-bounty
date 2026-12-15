@@ -2,12 +2,13 @@
 
 Generates a structured `CHANGELOG.md` from your git history — commits since
 the last tag, auto-categorized into **Added / Fixed / Changed / Removed**,
-with breaking changes called out. Output follows the
-[Keep a Changelog](https://keepachangelog.com) format.
+with breaking changes called out. The layout is inspired by
+[Keep a Changelog](https://keepachangelog.com).
 
 Works as a plain bash script or as a Claude Code skill (`/generate-changelog`).
 
-**Dependencies:** bash ≥ 3.2, git, coreutils (`date`, `tr`, `mv`). Nothing else.
+**Dependencies** include Bash 3.2 or newer, Git, awk and standard utilities
+(`date`, `tr`, `mktemp`, `chmod`, `stat`, `rm`, `mv`).
 
 ## Setup — 3 steps
 
@@ -26,29 +27,43 @@ Works as a plain bash script or as a Claude Code skill (`/generate-changelog`).
 
 3. Review `CHANGELOG.md` (or preview first with `--stdout`).
 
-That's it — no other dependencies.
-
 ## Claude Code skill
 
 With Claude Code, ask for `/generate-changelog` (or "update the changelog"):
 the agent loads [`.claude/skills/generate-changelog/SKILL.md`](SKILL.md) and
 runs the script for you via `bash "${CLAUDE_SKILL_DIR}/changelog.sh"` (the
 official skill-directory variable, quoted so paths with spaces work), showing
-the draft before writing anything.
+the draft before updating the changelog.
 
-## Existing changelogs are preserved
+## Updating an existing changelog
 
-If the output file already exists and looks like a changelog (has a
-`# Changelog` header), the script **merges**: the section for the current
-`--version` is replaced, older releases are kept, and the write is atomic
-(temp file + rename). If the file exists but is not a changelog, the script
-refuses to write (exit 1) unless `--force` is passed.
+Preview the generated section with `--stdout`. It omits the existing file.
+When writing, the script looks for a line containing exactly `# Changelog`.
+It inserts a new version after the introduction, before the first `## `
+heading or the final reference definitions.
+
+A matching section is **replaced in place, including manual notes**.
+For example, `--version 1.2` matches `## 1.2` and `## [1.2]`, with an optional
+suffix beginning with ` - ` (usually a date). The same rules apply to
+the default `Unreleased`. Brackets are retained. Replacement ends at the
+next `## ` heading or the end of the file. In the last section, the first
+link definition such as `[1.2]: URL`
+and everything after it are kept. Matching is line based, so heading-like
+lines inside code blocks count too. The first line sets LF or CRLF for
+the merged file.
+
+Missing headers and duplicate matches stop the merge. `--force` replaces
+the **entire file**. Directories, symlinks and other non-regular targets
+are rejected even with `--force`. The script writes a temporary file beside
+the destination, copies existing permission bits where supported and
+renames it into place. A failed `git log`, an empty range or a range with
+no visible entries leaves the destination untouched.
 
 ## Usage
 
 ```bash
 bash changelog.sh                 # commits since the last tag -> ./CHANGELOG.md
-bash changelog.sh --stdout        # preview on stdout, write nothing
+bash changelog.sh --stdout        # preview the generated section
 bash changelog.sh --from v1.2.0 --to HEAD --version 1.3.0
 bash changelog.sh --to v2.0.0     # range ends AT tag v2.0.0 (base = previous tag)
 ```
@@ -56,11 +71,11 @@ bash changelog.sh --to v2.0.0     # range ends AT tag v2.0.0 (base = previous ta
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--from <ref>` | most recent tag reachable from `--to` | start ref, exclusive |
-| `--to <ref>` | `HEAD` | end ref; if it names a tag, the range ends at that tag |
+| `--to <ref>` | `HEAD` | end ref; a tag such as `v2.0.0` or `refs/tags/v2.0.0` defaults to the previous tag as base |
 | `--first-parent` | off | follow only the first parent (tag discovery + history) |
 | `--version <name>` | `Unreleased` | version label in the header |
 | `-o, --output <file>` | `./CHANGELOG.md` | output path |
-| `--stdout` | off | print instead of writing |
+| `--stdout` | off | print the draft without updating the destination |
 | `--force` | off | overwrite the output file instead of merging |
 | `--include-merges` | off | include merge commits (always under "Changed") |
 | `--include-chore` | off | include chore/ci/build/test/style commits under "Other" |
@@ -72,7 +87,7 @@ bash changelog.sh --to v2.0.0     # range ends AT tag v2.0.0 (base = previous ta
   - `perf:`, `refactor:`, `revert:`, `docs:` and other known types → Changed
   - `chore:`, `ci:`, `build:`, `test:`, `style:` → skipped (with `--include-chore`: "Other")
   - scope `feat(api): …` is kept as a **bold prefix**
-  - `!` after the type, or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer
+  - `!` after the type or scope (including `security(api)!:`), or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer
     line (exact token at line start) → listed under **Breaking changes**,
     regardless of the type or of the chore filter
 - **Plain commits** fall back to first-word keywords: `add…` → Added,
@@ -85,7 +100,7 @@ bash changelog.sh --to v2.0.0     # range ends AT tag v2.0.0 (base = previous ta
 
 ### Classifier limits (known, by design)
 
-The keyword fallback is a heuristic, not a truth engine:
+The keyword fallback uses heuristics.
 - A commit whose *intent* is a fix but whose first word is neutral
   ("Update the guide", "Move the pin") lands in Changed.
 - Verbs like `prevent`/`preserve`/`port` are fix-like in most projects but
@@ -93,8 +108,10 @@ The keyword fallback is a heuristic, not a truth engine:
   those words.
 - Unknown `word:` lead-ins that are not Conventional types are treated as
   plain messages.
-If accuracy matters, use Conventional Commits (`fix: …`) — the parser is
-exact for those.
+
+The parser checks subject patterns and body lines. It does not validate
+the full Conventional Commits grammar or distinguish a quoted footer at
+the start of a line from a real one. Review the draft before publishing.
 
 ## Edge cases handled
 
@@ -102,19 +119,20 @@ exact for those.
 - **Shallow clone** → warns and suggests `git fetch --unshallow`.
 - **Tag on a merged side branch** → the default tag pick can make the range
   empty; use `--from <older-tag>` or `--first-parent`.
-- **No commits since the last tag** → exits cleanly without writing a file.
+- **Empty or fully filtered range** → exits cleanly without writing a file.
 - **Multi-line bodies, huge bodies, control characters** → parsed safely
   (NUL-delimited git stream; breaking-footer detection is pure bash, no
   grep/pipe).
-- **HTML in subjects** (`<input>`, `<!-- … -->`) → escaped so Markdown
-  rendering is not broken.
+- **Angle brackets in subjects and scopes** are backslash escaped.
+  Review other Markdown markup before publishing.
 
 ## Tests
 
 A zero-framework regression suite lives in [`tests/run-tests.sh`](../../tests/run-tests.sh):
 it builds throwaway git repos and verifies categorization, breaking-change
 detection, `--to` ref handling, changelog preservation/`--force`, merge
-handling and the edge cases above. Run:
+handling and the edge cases above. The symlink and mode checks report
+`SKIP` when the test filesystem lacks those features. Run the suite with
 
 ```bash
 bash tests/run-tests.sh
@@ -124,5 +142,5 @@ bash tests/run-tests.sh
 
 See [`examples/CHANGELOG-requests-v2.34.0.sample.md`](../../examples/CHANGELOG-requests-v2.34.0.sample.md)
 for real output generated on [psf/requests](https://github.com/psf/requests).
-Note: the date in the header is the generation date, not the original
-release date.
+The sample uses the custom range `v2.33.0..v2.34.0`. Omitting `--from`
+would select `v2.34.0.dev1` as the base. The header shows the generation date.

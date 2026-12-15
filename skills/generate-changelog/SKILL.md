@@ -35,32 +35,40 @@ Then `/generate-changelog` is available in that project.
    bash "${CLAUDE_SKILL_DIR}/changelog.sh" --stdout
    ```
 
-   `--stdout` prints the changelog without writing any file, so you can
+   `--stdout` prints the changelog without updating the destination, so you can
    review it first.
 
 2. Read the output. It groups commits since the most recent git tag into
    **Added / Fixed / Changed / Removed** (plus a **Breaking changes** section
-   when commits are marked breaking), following the
-   [Keep a Changelog](https://keepachangelog.com) format.
+   when commits are marked breaking). The layout is inspired by
+   [Keep a Changelog](https://keepachangelog.com).
 
 3. Show the result to the user. If they approve it, write it to disk:
 
    ```bash
-   bash "${CLAUDE_SKILL_DIR}/changelog.sh" --version <X.Y.Z>
+   bash "${CLAUDE_SKILL_DIR}/changelog.sh" --version 1.2.0
    ```
 
-   Ask the user for the version label; if they don't give one, keep the
-   default `Unreleased`.
+   Replace `1.2.0` with the requested version. Omit `--version` to use
+   the default `Unreleased`.
 
-## Existing changelogs are preserved
+## Updating an existing changelog
 
-When `CHANGELOG.md` already exists, the script never destroys it: the section
-for `--version` is replaced (older releases are kept) and the new section is
-inserted under the `# Changelog` header. The write is atomic (temp file +
-rename). If the target file exists but does not look like a changelog (no
-`# Changelog` header), the script refuses to write — pass `--force` to
-overwrite anyway. Never suggest `--force` unless the user explicitly wants
-the old file replaced.
+Check the target section before writing. The preview only shows the draft.
+A merge requires an exact `# Changelog` line. New versions go after the
+introduction, before the first `## ` heading or final link definitions.
+
+The script replaces **all notes in the matching section**, including
+manual edits. It recognizes `## Unreleased`, `## [Unreleased]` and the same
+forms for a supplied version. Any suffix starting with ` - ` is allowed.
+The section ends at the next `## ` heading or end of file. A final block from
+the first `[label]: URL` definition in the last section is kept. Matching
+is line based, including inside code blocks.
+
+Missing headers and duplicate matches stop a merge. Use `--force` only
+when the user explicitly wants to replace the entire file. Symlinks and
+other non-regular targets are rejected. The script renames a temporary
+file into place after generation succeeds.
 
 ## Options worth knowing
 
@@ -80,19 +88,20 @@ the old file replaced.
 
 - Conventional Commits: `feat:`, `fix:`, `perf:`, `refactor:`, `remove:`,
   with optional scope `feat(api):` and breaking marker `feat(api)!:` or a
-  `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer line.
+  `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer line. Custom types such
+  as `security(api)!:` also trigger the breaking section.
 - Plain commit messages fall back to keyword matching (`add…` → Added,
   `fix…`/`prevent…`/`preserve…` → Fixed, `remove…`/`drop…` → Removed,
   anything else → Changed). The classifier is heuristic: see the README for
   its known limits.
 - Merge commits are skipped by default.
 
-## Dry-run flow (no files written)
+## Previewing a draft
 
 ```bash
 bash "${CLAUDE_SKILL_DIR}/changelog.sh" --stdout            # since the last tag
 bash "${CLAUDE_SKILL_DIR}/changelog.sh" --stdout --from v1.0.0 --to HEAD
 ```
 
-If the script reports "no commits in range", tell the user there is nothing
-new since the last tag instead of writing an empty changelog.
+If the range is empty or all commits are filtered out, report that there
+are no entries to add. The script leaves the destination untouched.

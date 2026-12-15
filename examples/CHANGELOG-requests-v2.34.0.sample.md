@@ -4,13 +4,10 @@
   Command:
     bash changelog.sh --from v2.33.0 --to v2.34.0 --version 2.34.0 --stdout
 
-  Notes:
-  - The date in the header is the GENERATION date (2026-12-14), not the
-    original release date of requests 2.34.0 (2026-05-11). The script does
-    not read tag dates; pass your own date if you need the release date.
-  - The explicit range v2.33.0..v2.34.0 includes intermediate release
-    commits (v2.33.1, v2.34.0.dev1, v2.34.0); they appear under "Changed"
-    as plain commits.
+  The header shows the generation date (2026-12-14).
+  The custom range v2.33.0..v2.34.0 includes v2.33.1, v2.34.0.dev1 and
+  v2.34.0 as plain release commits under "Changed". With --to v2.34.0
+  alone, the automatically selected base would be v2.34.0.dev1.
 -->
 # Changelog
 

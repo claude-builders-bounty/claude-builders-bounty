@@ -23,7 +23,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TMPROOT="$(mktemp -d)"
+TMPROOT="$(mktemp -d)" || exit 1
 
 ok()   { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
@@ -45,6 +45,9 @@ new_repo() { # new_repo <name>
   (
     cd "$dir"
     git init -q -b main .
+    git config core.autocrlf false
+    git config commit.gpgsign false
+    git config core.hooksPath /dev/null
     git config user.name "Test User"
     git config user.email "test@example.com"
   )
@@ -104,7 +107,7 @@ commit "$R" "Update the contributing guide"
 run_cl "$R" --stdout
 check "M4: 'sessions: fix ...' -> Fixed"  "$(contains "$OUT" '### Fixed' && contains "$OUT" 'sessions: fix hooks type'; echo $?)"
 check "M4: Prevent -> Fixed"              "$(contains "$OUT" 'Prevent Response self-reference'; echo $?)"
-check "M4: fixed section has 3 entries"   "$([ "$(printf '%s\n' "$OUT" | sed -n '/### Fixed/,/###/p' | grep -c '^- ')" -eq 4 ]; echo $?)"
+check "M4: fixed section has 4 entries"   "$([ "$(printf '%s\n' "$OUT" | sed -n '/### Fixed/,/###/p' | grep -c '^- ')" -eq 4 ]; echo $?)"
 check "M4: Port -> Fixed"                 "$(contains "$OUT" 'Port bpo-39057'; echo $?)"
 check "M4: Update stays Changed"          "$(contains "$OUT" 'Update the contributing guide'; echo $?)"
 
@@ -247,6 +250,139 @@ check "help: no leaked code" "$([ "$(contains "$OUT" 'set -euo pipefail'; echo $
 check "help: documents --force" "$(contains "$OUT" '--force'; echo $?)"
 bash "$CHANGELOG_SH" --bogus >/dev/null 2>&1; RC=$?
 check "unknown option: rc=1" "$([ "$RC" -eq 1 ]; echo $?)"
+
+# --------------------------------------------------------------------------
+# 12. Whole-file round trips, bracketed labels, references and CRLF
+# --------------------------------------------------------------------------
+R="$(new_repo roundtrip)"
+commit "$R" 'feat: fresh entry'
+file="$R/CHANGELOG.md"
+printf '# Changelog\n\nIntro text\n\n## 1.0\n\nOld\n' > "$file"
+run_cl "$R"
+check "insert after preamble" "$(grep -q '^Intro text$' "$file" && grep -q '^## Unreleased ' "$file" && grep -q '^Old$' "$file"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R"
+check "second generation identical byte for byte" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+printf '# Changelog\r\n\r\n## [Unreleased]\r\n\r\nDraft\r\n\r\n## [1.2] - 2020-01-01\r\n\r\nOld\r\n\r\n' > "$file"
+printf '[Unreleased]: https://example.org/next\r\n[1.2]: https://example.org/old\r\n' > "$R/links"
+cat "$R/links" >> "$file"
+run_cl "$R"
+check "replace [Unreleased] in place" "$(grep -q '^## \[Unreleased\] - ' "$file" && ! grep -q 'Draft' "$file" && grep -q 'Old' "$file"; echo $?)"
+run_cl "$R" --version 1.2
+check "replace last [1.2] without duplicating" "$([ "$(grep -c '^## ' "$file")" -eq 2 ] && grep -q '^## \[1.2\] - ' "$file" && ! grep -q 'Old' "$file"; echo $?)"
+check "keep final link definitions" "$(tail -n 2 "$file" | cmp -s - "$R/links"; echo $?)"
+check "CRLF throughout" "$(awk -v BINMODE=3 '!/\r$/ {exit 1}' "$file"; echo $?)"
+cp "$file" "$R/first"
+run_cl "$R" --version 1.2
+check "bracketed CRLF round trip" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+printf '# Changelog\n\n## 1.2\n\nManual\n\n## [1.2]\n' > "$file"
+cp "$file" "$R/first"
+run_cl "$R" --version 1.2
+check "reject ambiguous duplicate headings" "$([ "$RC" -ne 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+# --------------------------------------------------------------------------
+# 13. Filtering, custom types, scope escaping and ref disambiguation
+# --------------------------------------------------------------------------
+R="$(new_repo filtered)"
+commit "$R" 'chore: hidden'
+printf '# Changelog\n\n## Unreleased\n\nDraft\n' > "$R/original"
+cp "$R/original" "$R/CHANGELOG.md"
+run_cl "$R"
+check "filtered range preserves manual notes" "$([ "$RC" -eq 0 ] && cmp -s "$R/original" "$R/CHANGELOG.md"; echo $?)"
+run_cl "$R" --include-chore --stdout
+check "include filtered entries on request" "$(contains "$OUT" '### Other' && contains "$OUT" 'hidden'; echo $?)"
+commit "$R" 'security(api)!: rotate tokens'
+commit "$R" 'feat(<i>ui</i>): UI'
+touch "$R/main"
+run_cl "$R" --to main --stdout
+check "branch and file with same name" "$([ "$RC" -eq 0 ] && contains "$OUT" 'rotate tokens'; echo $?)"
+check "custom breaking type" "$(contains "$OUT" '### Breaking changes' && contains "$OUT" 'rotate tokens'; echo $?)"
+check "escape scope HTML" "$(contains "$OUT" '**\<i\>ui\</i\>:** UI' && ! contains "$OUT" '<i>'; echo $?)"
+git -C "$R" tag v1 HEAD~2
+git -C "$R" tag v2
+run_cl "$R" --to v2 --stdout
+short="${OUT#*# Changelog}"
+run_cl "$R" --to refs/tags/v2 --stdout
+check "qualified tag matches short tag" "$(contains "$OUT" 'rotate tokens' && [ "$short" = "${OUT#*# Changelog}" ]; echo $?)"
+
+# --------------------------------------------------------------------------
+# 14. Reject incomplete options, partial history and failed writes
+# --------------------------------------------------------------------------
+commit "$R" 'fix: visible'
+for opt in --from --to --version --output -o; do
+  run_cl "$R" "$opt" --stdout
+  check "$opt rejects following flag as value" "$([ "$RC" -ne 0 ] && contains "$OUT" 'needs a value' && cmp -s "$R/original" "$R/CHANGELOG.md"; echo $?)"
+done
+run_cl "$R" --version
+check "missing value at end" "$([ "$RC" -ne 0 ] && contains "$OUT" 'needs a value'; echo $?)"
+mkdir "$R/bin" "$R/folder" "$R/temp"
+run_cl "$R" -o folder --force
+check "reject output directory" "$([ "$RC" -ne 0 ] && [ -z "$(ls -A "$R/folder")" ]; echo $?)"
+
+export REAL_GIT
+REAL_GIT="$(command -v git)"
+cat > "$R/bin/git" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = log ]; then
+  printf '1234567\000feat: partial\000\000\000'
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+SH
+chmod +x "$R/bin/git"
+PATH="$R/bin:$PATH" TMPDIR="$R/temp" run_cl "$R"
+check "partial git log fails without writes" "$([ "$RC" -ne 0 ] && contains "$OUT" 'git log failed' && cmp -s "$R/original" "$R/CHANGELOG.md" && [ -z "$(ls -A "$R/temp")" ]; echo $?)"
+rm "$R/bin/git"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$R/bin/mv"
+chmod +x "$R/bin/mv"
+PATH="$R/bin:$PATH" run_cl "$R"
+check "rename failure keeps original and cleans temp" "$([ "$RC" -ne 0 ] && cmp -s "$R/original" "$R/CHANGELOG.md" && ! compgen -G "$R/CHANGELOG.md.tmp.*" >/dev/null; echo $?)"
+
+if MSYS=winsymlinks:nativestrict ln -s original "$R/link" 2>/dev/null && [ -L "$R/link" ]; then
+  run_cl "$R" --force -o link
+  check "refuse symlink even with force" "$([ "$RC" -ne 0 ] && [ -L "$R/link" ] && cmp -s "$R/original" "$R/CHANGELOG.md"; echo $?)"
+  (cd "$R" && MSYS=winsymlinks:nativestrict bash -c '
+    ln -s original "CHANGELOG.md.tmp.$$" && exec bash "$1"
+  ' bash "$CHANGELOG_SH" 2>/dev/null)
+  RC=$?
+  check "ignore pre-existing PID symlink" "$([ "$RC" -eq 0 ] && [ ! -L "$R/CHANGELOG.md" ] && grep -q 'Draft' "$R/original" && grep -q 'visible' "$R/CHANGELOG.md"; echo $?)"
+else
+  printf 'SKIP native symlinks unavailable\n'
+fi
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+chmod 600 "$R/CHANGELOG.md"
+if [ "$(file_mode "$R/CHANGELOG.md")" = 600 ]; then
+  run_cl "$R"
+  check "retain private mode" "$([ "$RC" -eq 0 ] && [ "$(file_mode "$R/CHANGELOG.md")" = 600 ]; echo $?)"
+  chmod 644 "$R/CHANGELOG.md"
+  run_cl "$R" --force
+  check "retain shared read mode with force" "$([ "$RC" -eq 0 ] && [ "$(file_mode "$R/CHANGELOG.md")" = 644 ]; echo $?)"
+else
+  printf 'SKIP POSIX permissions unavailable\n'
+fi
+
+# --------------------------------------------------------------------------
+# 15. First-parent discovery and traversal, real shallow linked worktree
+# --------------------------------------------------------------------------
+R="$(new_repo parents)"
+commit "$R" 'feat: baseline'
+git -C "$R" tag base
+git -C "$R" checkout -q -b side
+commit "$R" 'feat: side only'
+git -C "$R" tag side-tag
+git -C "$R" checkout -q main
+git -C "$R" merge -q --no-ff side -m 'Merge side'
+commit "$R" 'fix: main only'
+run_cl "$R" --first-parent --stdout
+check "first-parent ignores side tag" "$(contains "$OUT" 'commits in base..HEAD'; echo $?)"
+check "first-parent excludes side history" "$(contains "$OUT" 'main only' && ! contains "$OUT" 'side only'; echo $?)"
+git clone -q --no-local --depth 1 "$R" "$TMPROOT/shallow"
+run_cl "$TMPROOT/shallow" --stdout
+check "shallow clone warning" "$(contains "$OUT" 'shallow clone detected' && contains "$OUT" 'main only'; echo $?)"
+git -C "$TMPROOT/shallow" worktree add -q --detach "$TMPROOT/linked" HEAD
+run_cl "$TMPROOT/linked" --stdout
+check "shallow linked worktree warning" "$(contains "$OUT" 'shallow clone detected' && contains "$OUT" 'main only'; echo $?)"
 
 # --------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
