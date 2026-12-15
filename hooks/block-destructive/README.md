@@ -31,8 +31,9 @@ never executed passes through:
 
 Text that **is** executed is analysed recursively:
 `echo "$(rm -rf /)"`, ``echo `rm -rf /` ``, `sh -c "rm -rf /"`,
-`eval "rm -rf /"`, `xargs rm -rf`, `docker exec db rm -rf /data`,
-`kubectl exec pod -- rm -rf /x`, bash heredocs
+`eval "rm -rf /"`, `eval -- rm -rf cache`, `xargs rm -rf`,
+`docker exec -i db rm -rf /data`, `kubectl exec -n dev pod -- rm -rf /x`,
+Bash heredocs
 (`psql <<EOF` / `DELETE FROM t` / `EOF`), PowerShell here-strings
 (`Invoke-Sqlcmd -Query @"` / `DROP TABLE x` / `"@`).
 
@@ -122,7 +123,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 223 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 227 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -131,7 +132,8 @@ cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
 regression: a plain newline must never disable the check), SQL comments,
 quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
 query flags, Bash redirection targets, grouped shell options, syntax checks,
-heredoc descriptors and delimiters, psql metacommand escapes, RETURNING aliases,
+heredoc descriptors and delimiters, ANSI-C quoting, multi-argument `eval`,
+container exec options, psql metacommand escapes, RETURNING aliases,
 TRUNCATE columns, SQL values that start with a dash, `git push -o` option values
 (including attached values with dashes), PowerShell script blocks
 (including assigned `switch` expressions and common cmdlet options), parenthesized
@@ -162,7 +164,8 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   the hook allows the script supplied by `-c` or stdin. It still checks
   substitutions run by the calling shell, including those in unquoted
   heredocs. `+n` or `+o noexec` re-enables execution. Explicit interactive
-  mode (`-i`) and other interpreters are checked conservatively.
+  mode (`-i`) and other interpreters are checked conservatively. Syntax
+  checks with `sh -n` or `dash -n` can therefore trigger a block.
 - **Log privacy.** The log stores full commands and can be sensitive, so on
   POSIX it is created with mode `0600` (an existing file keeps its
   permissions). Concurrent hook processes serialise their appends with an
@@ -192,8 +195,15 @@ generated registration** (direct argv and, on Windows, through Git Bash).
 - Bash output redirects such as `2>log`, `>>trace` and `2>&1` are
   separated from arguments, including before the executable or `-c`.
   Substitutions in filenames are still checked. The hook does not follow
-  descriptor copies, reopened pipes or process substitutions. Generated
-  delimiters and some ANSI-C escapes can obscure a heredoc boundary.
+  named descriptors such as `{out}>log`, descriptor copies, reopened pipes
+  or process substitutions.
+- Bash ANSI-C quotes (`$'...'`) work in arguments, scripts, redirection
+  filenames and heredoc delimiters. The hook decodes common escapes such
+  as `\'`, `\\`, `\n` and `\t`, plus hexadecimal and octal ASCII bytes.
+  For example, `psql -c $'-- cleanup\nDROP TABLE logs;'` is blocked.
+  Substitutions inside these quotes are literal until an interpreter
+  parses the value as code. Unicode escapes, multibyte sequences and
+  generated delimiters can still obscure commands or heredoc boundaries.
 - Bash pipeline checks cover a single literal producer feeding `psql`,
   `mysql` or `mariadb` directly or through recognised wrappers. For
   `sqlite3` and `duckdb` the client must be bare or take one database name.
@@ -207,8 +217,9 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   override implicit stdin. An explicit `psql -f -` still reads it.
   `psql -l` / `--list` lists databases and skips query execution.
 - The hook skips arguments of common psql metacommands such as `\echo`,
-  `\set`, `\dt` and `\x`. It handles doubled quotes and backslash escapes
-  inside single-quoted arguments and recognises `\g` as a query boundary.
+  `\set`, `\d`, `\d+`, `\dt`, `\du`, `\dn`, `\l` and `\x`. It handles
+  doubled quotes and backslash escapes inside single-quoted arguments and
+  recognises `\g` as a query boundary.
   Other metacommands, variable expansion and conditional execution can
   change which SQL reaches the server.
   Backslash escapes assume MySQL's default mode and PostgreSQL's `E'...'`
@@ -244,8 +255,14 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   can hide the flag. The hook does not evaluate arbitrary expressions,
   resolve custom invokers or track values across statements. For example,
   `$flag='--force'; git push $flag` can pass.
-- Wrapper support is partial. For example, `nice -n 10` before a command
-  can hide it from the parser.
+- Bash `eval` joins multiple arguments with spaces and parses the result
+  again. The hook checks both `eval rm -rf cache` and `eval -- rm -rf cache`.
+  Values built from variables may be unavailable to the parser.
+- Wrapper support is partial. The hook recognises common options in
+  `docker exec -i app psql`, `docker exec -it -u root app sh` and
+  `kubectl exec -n dev pod -- psql`. Other options that consume a value
+  can hide the executable. For example, `xargs rm -rf` is checked, but
+  `xargs -n 1 rm -rf`, `nice -n 10 rm -rf cache` and `find -exec` can pass.
 - `git push --force-with-lease` and refspec force (`git push origin +main`)
   are allowed; the issue only asks for `--force` / `-f`.
 - The hook is a guardrail that complements Claude Code's permission system,

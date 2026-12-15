@@ -1175,7 +1175,8 @@ class TestClientAndShellRegressions(unittest.TestCase):
     def test_psql_meta_argument_quotes_and_escapes(self):
         for meta in (r"\echo 'phase\nstart'", r"\set msg 'part\tone'", r"\echo 'C:\\tmp'",
                      r"\echo 'it''s ok'", r"\echo 'a\\b'", r"\echo 'a\g'",
-                     r"\echo 'it\'s ok' \echo 'DROP TABLE x'", r"\dt", r"\conninfo", r"\x on"):
+                     r"\echo 'it\'s ok' \echo 'DROP TABLE x'", r"\dt", r"\conninfo", r"\x on",
+                     r"\d", r"\d+", r"\du", r"\dn", r"\l"):
             prefix = "psql <<'SQL'\n" + meta + "\n"
             self.check_commands([prefix + query + ";\nSQL" for query in (
                 "DROP TABLE logs", "DELETE FROM logs", "TRUNCATE TABLE logs")], 2)
@@ -1245,6 +1246,77 @@ class TestClientAndShellRegressions(unittest.TestCase):
             "psql --output -l -c 'DROP TABLE x'", "psql -d -l -c 'DROP TABLE x'", "psql -Xc'DELETE FROM logs'",
             "psql -v key=--list <<<'DROP TABLE x'", "psql -- -l <<<'DROP TABLE x'",
         ], 2)
+
+    def test_ansi_c_arguments_and_scripts(self):
+        self.check_commands([
+            "bash 2>/dev/null -c $'git push --force origin dev'",
+            "bash -c $'rm -rf cache'",
+            r"psql -c $'-- cleanup\nDROP TABLE foo;'",
+            "mysql -e $'TRUNCATE TABLE foo'",
+            "psql -c $'DELETE FROM foo'",
+            "git push $'--force'", "rm $'-rf' tmp",
+            "psql <<< $'DELETE FROM foo'",
+            r"git push --fo$'\x72ce'", r"rm $'\055rf' tmp",
+            r"bash -c $'rm\t-rf cache'", r"bash <<< $'echo ok\ngit push -f'",
+            r"printf '%s' $'-- cleanup\nDELETE FROM logs;' | psql",
+            r"bash -c $'echo $(rm -rf cache)'",
+        ], 2)
+        self.check_commands([
+            "git push $'--force-with-lease'", "rm $'-r' tmp",
+            r"rm $'\\x2drf' tmp", r"psql -c $'SELECT \'DROP TABLE foo\''",
+            r"mysql -e $'-- TRUNCATE TABLE foo\nSELECT 1'",
+            "psql <<< $'DELETE FROM foo WHERE id=2'",
+            "bash -n -c $'rm -rf cache'",
+            "bash -c 'echo ok' _ $'git push --force'",
+            "printf '%s' $'$(rm -rf cache) `git push --force`'",
+            "echo ok >$'$(rm -rf cache)'",
+        ], 0)
+
+    def test_ansi_c_escaped_apostrophes(self):
+        self.check_commands([
+            r"printf $'It\'s ready\n'; git push --force origin dev",
+            r"echo ok >$'it\'s.log'; rm -rf cache",
+            r"echo $(printf $'it\'s )'; rm -rf cache)",
+        ], 2)
+        for command in ("git push --force origin dev", "rm -rf cache",
+                        'psql -c "DROP TABLE logs"', 'mysql -e "TRUNCATE TABLE logs"',
+                        'psql -c "DELETE FROM logs"'):
+            self.check_commands([
+                r"printf '%s' $'it\'s ok; " + command + "; more'",
+                r"echo ok >$'it\'s ok; " + command + "; more'",
+            ], 0)
+
+    def test_eval_multiple_operands(self):
+        self.check_commands([
+            "eval rm -rf cache", "eval git push --force origin main",
+            "eval -- rm -rf cache", "eval 'rm -rf cache'",
+            "eval 'echo ok;' git push --force", "eval $'echo $(rm -rf cache)'",
+        ], 2)
+        self.check_commands([
+            "eval -- echo rm -rf cache", "eval git push --force-with-lease",
+            "eval 'echo' 'git push --force'", "eval --",
+        ], 0)
+
+    def test_container_exec_options(self):
+        self.check_commands([
+            "docker exec -i app rm -rf cache",
+            "docker exec -it app git push --force origin dev",
+            'docker exec -u root app psql -c "DROP TABLE logs"',
+            "docker exec --user=root -i -- app rm -rf cache",
+            'kubectl exec -n dev pod -- mysql -e "TRUNCATE TABLE logs"',
+            "kubectl exec -it pod -c worker -- git push --force",
+            "docker exec -i app psql <<'SQL'\nDELETE FROM logs;\nSQL",
+            "kubectl exec -i pod -- psql <<'SQL'\nDROP TABLE logs;\nSQL",
+            "docker exec app rm -rf cache", "kubectl exec pod -- rm -rf cache",
+        ], 2)
+        self.check_commands([
+            "docker exec -i app echo rm -rf cache",
+            "docker exec -it -u root app git push --force-with-lease",
+            "docker exec -e 'NOTE=rm -rf cache' app echo ok",
+            "kubectl exec -n dev pod -- echo git push --force",
+            "kubectl exec pod -- printf '%s' -- rm -rf cache",
+            "docker exec -i app psql <<'SQL'\nDELETE FROM logs WHERE id=3;\nSQL",
+        ], 0)
 
     def test_ansi_c_heredoc_delimiters(self):
         for delimiter, end in ((r"$'E\x4eD'", "END"), (r"$'E\116D'", "END"),

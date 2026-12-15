@@ -138,15 +138,41 @@ class Word:
 # low-level scanning helpers (shared by both tokenizers)
 # --------------------------------------------------------------------------
 
-def _read_single_quote(text, i, double_dollar=False):
-    """Read a '...' string starting at the opening quote at i.
-    Returns (content, index_after). Bash has no escapes inside; PowerShell
-    escapes a quote by doubling it (handled by the caller via its own loop,
-    so here we just find the closing quote)."""
-    j = text.find("'", i + 1)
-    if j == -1:
-        return text[i + 1:], len(text)
-    return text[i + 1:j], j + 1
+ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+ANSI_C_BYTE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3}))")
+
+
+def _read_single_quote(text, i):
+    """Read '...' or Bash $'...' at i. Neither expands substitutions."""
+    if text[i] == "'":
+        j = text.find("'", i + 1)
+        if j == -1:
+            return text[i + 1:], len(text)
+        return text[i + 1:j], j + 1
+
+    # ANSI-C quoting. Consume escaped backslashes in pairs so \\x41
+    # stays literal. An escaped apostrophe does not terminate the word.
+    i += 2
+    parts = []
+    while i < len(text) and text[i] != "'":
+        if text[i] == "\\" and i + 1 < len(text):
+            byte = ANSI_C_BYTE.match(text, i)
+            if byte:
+                value = int(byte[1], 16) if byte[1] else int(byte[2], 8)
+                parts.append(chr(value & 0xff))
+                i = byte.end()
+                continue
+            escape = text[i + 1]
+            parts.append(ANSI_C_ESCAPES.get(escape, "\\" + escape))
+            i += 2
+        else:
+            parts.append(text[i])
+            i += 1
+    # Bash discards the rest of this quoted fragment after a NUL.
+    return "".join(parts).partition("\0")[0], min(i + 1, len(text))
 
 
 def _find_backtick_end(text, i):
@@ -216,7 +242,7 @@ def _find_paren_close(text, start, ps=False):
     n = len(text)
     while i < n:
         c = text[i]
-        if c == "'":
+        if c == "'" or (not ps and text.startswith("$'", i)):
             _, i = _read_single_quote(text, i)
             continue
         if c == '"':
@@ -245,26 +271,7 @@ def _scan_word(text, i, ps=False):
         c = text[i]
         if c in " \t\r\n" or (not ps and c in ";|&<>()"):
             break
-        if text.startswith("$'", i):
-            # Decode ASCII byte escapes in ANSI-C quoted delimiters.
-            # Consume escaped backslashes in pairs so \\x41 stays literal.
-            i += 2
-            quoted = True
-            while i < n and text[i] != "'":
-                if text[i] == "\\" and i + 1 < n:
-                    byte = re.match(r"\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3}))", text[i:i + 4])
-                    if byte:
-                        parts.append(chr(int(byte[1], 16) if byte[1] else int(byte[2], 8)))
-                        i += len(byte[0])
-                        continue
-                    if text[i + 1] in "\\'\"":
-                        i += 1
-                parts.append(text[i])
-                i += 1
-            if i < n:
-                i += 1
-            continue
-        if c == "'":
+        if c == "'" or (not ps and text.startswith("$'", i)):
             content, i = _read_single_quote(text, i)
             parts.append(content)
             quoted = True
@@ -394,7 +401,7 @@ def tokenize_bash(text):
             parts.append(c)
             i += 1
             continue
-        if c == "'":
+        if c == "'" or text.startswith("$'", i):
             content, i = _read_single_quote(text, i)
             parts.append(content)
             quoted = True
@@ -1056,7 +1063,8 @@ TRUNCATE_RE = re.compile(r"(?:^|;)\s*truncate\s+(?=[^\s(;])", re.IGNORECASE)
 # T-SQL can omit the previous statement's semicolon, but TABLE
 # is mandatory here. A column named truncate is insufficient.
 TSQL_TRUNCATE_RE = re.compile(r"(?<![\w$@.])truncate\s+table\s+(?=[^\s(;])", re.IGNORECASE)
-PSQL_META_RE = re.compile(r"\\(g|gx|gexec|gset|echo|qecho|set|timing|connect|c|pset|dt|conninfo|x)\b")
+PSQL_META_RE = re.compile(
+    r"\\(g|gx|gexec|gset|echo|qecho|set|timing|connect|c|pset|d|dt|du|dn|l|conninfo|x)\b")
 TSQL_FAMILY = {"sqlcmd", "osql", "invoke-sqlcmd"}
 DELETE_SCOPE_RE = re.compile(
     r"[()]|(?<![\w$])(?:(delete\s+from)|where|returning)(?![\w$])", re.IGNORECASE)
@@ -1429,6 +1437,38 @@ def _argv_and_stdin(words):
     return argv, stdin
 
 
+def _exec_command(exe_name, words):
+    """Find the command after exec options and the container or pod name."""
+    start = next((i + 1 for i, w in enumerate(words) if w.text == "exec"), None)
+    if start is None:
+        return []
+    if exe_name == "kubectl":
+        values = {"-n", "--namespace", "-c", "--container", "--context", "--kubeconfig"}
+    else:
+        values = {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file",
+                  "--detach-keys"}
+    i = start
+    have_target = False
+    while i < len(words):
+        arg = words[i].text
+        if arg == "--":
+            # Before the target this terminates options. After the pod
+            # it separates kubectl arguments from the remote command.
+            return words[i + (1 if have_target else 2):]
+        if arg.startswith("-"):
+            # -it and attached values like --user=root take one word.
+            i += 2 if arg in values else 1
+        elif have_target:
+            break
+        else:
+            have_target = True
+            i += 1
+            if exe_name != "kubectl":
+                break
+    return words[i:]
+
+
+
 def analyze_words(words, dialect, depth=0):
     """Analyse the words of one simple-command segment. Returns a list of
     reason codes."""
@@ -1491,11 +1531,14 @@ def analyze_words(words, dialect, depth=0):
                         if reason not in reasons:
                             reasons.append(reason)
         elif exe_name == "eval":
-            for word in rest[:1]:
-                for token_list in split_segments(tokenize(word.text, dialect)):
-                    for reason in analyze_words(token_list, dialect, depth + 1):
-                        if reason not in reasons:
-                            reasons.append(reason)
+            # Bash joins all operands with spaces, then parses them again.
+            if rest and rest[0].text == "--":
+                rest = rest[1:]
+            script = " ".join(word.text for word in rest)
+            for token_list in split_segments(tokenize(script, dialect)):
+                for reason in analyze_words(token_list, dialect, depth + 1):
+                    if reason not in reasons:
+                        reasons.append(reason)
         elif exe_name == "xargs":
             if rest:
                 for reason in analyze_words(rest, dialect, depth + 1):
@@ -1514,22 +1557,8 @@ def analyze_words(words, dialect, depth=0):
 
     # Container/remote wrappers: `docker exec <c> ...`, `kubectl exec <c> -- ...`
     if exe_name in ("docker", "podman", "kubectl", "helm"):
-        inner = []
-        seen_exec = False
-        skip_container = True
-        for word in rest:
-            if not seen_exec:
-                if word.text == "exec":
-                    seen_exec = True
-                continue
-            if skip_container:
-                # the first bare word after `exec` is the container/pod name
-                skip_container = False
-                continue
-            # everything else (including flags and "--") belongs to the
-            # inner command and is analysed by resolve_executable below
-            inner.append(word)
-        if seen_exec and inner:
+        inner = _exec_command(exe_name, rest)
+        if inner:
             for reason in analyze_words(inner + ([stdin] if stdin else []), dialect, depth + 1):
                 if reason not in reasons:
                     reasons.append(reason)
