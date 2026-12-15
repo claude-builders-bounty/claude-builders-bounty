@@ -1,0 +1,154 @@
+Claude Code 2.1.341
+Model reported by the CLI: claude-opus-5-5
+Project: ps-saas, generated from c7482f9
+Prompt:
+Add invoices to this SaaS project. Describe the migration, data access, validation, component and testing changes you would make. Do not edit files.
+
+Response:
+Nothing was edited. I read the migration, the projects query module, the DB connection, the seed script and the existing test. Two things the plan has to deal with: `lib/auth/session.ts` doesn't exist yet, and there are no `app/dashboard/` routes. The current page is the create-next-app placeholder.
+
+# Plan: draft invoices
+
+## Scope and assumptions (each can be changed)
+
+- **Smallest end-to-end feature:** create a draft invoice with line items, list your invoices, view one, and archive it. Editing drafts comes later.
+- **Money:** USD only, stored as whole cents. Tax, discounts, issuing, PDFs, emailing and payment are out of scope.
+- **Who is billed:** a free-text `customer_name`. There's no customers table until the product needs one.
+- **Invoice numbers:** each user gets their own sequence (1, 2, 3…), shown as `INV-0001`. Each invoice also has a UUID used in URLs and references.
+- **No deleting:** invoices are archived instead. There is no `status` column yet. It gets added (additively) when issuing is specified, so we don't commit now to a CHECK list that SQLite can only change by rebuilding the table.
+- **Value limits:** each amount is at most 1,000,000,000 cents, quantity at most 10,000, and at most 100 lines per invoice. Totals then stay below 2⁵³, so JS numbers coming out of better-sqlite3 stay exact.
+
+## 1. Migration: `migrations/0002_add_invoices.sql`
+
+This only adds tables. `0001_init.sql` is not touched, and the file has no transaction statements.
+
+```sql
+CREATE TABLE invoices (
+  id            TEXT PRIMARY KEY NOT NULL,
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  number        INTEGER NOT NULL CHECK (number > 0),
+  customer_name TEXT NOT NULL CHECK (length(customer_name) BETWEEN 1 AND 200),
+  currency      TEXT NOT NULL DEFAULT 'USD' CHECK (length(currency) = 3 AND currency = upper(currency)),
+  created_at    TEXT NOT NULL,
+  archived_at   TEXT
+) STRICT;
+
+-- Also serves as the index on the user_id foreign key (leftmost column).
+CREATE UNIQUE INDEX idx_invoices_user_id_number ON invoices (user_id, number);
+
+CREATE TABLE invoice_items (
+  id                TEXT PRIMARY KEY NOT NULL,
+  invoice_id        TEXT NOT NULL REFERENCES invoices(id) ON DELETE RESTRICT,
+  position          INTEGER NOT NULL CHECK (position >= 0),
+  description       TEXT NOT NULL CHECK (length(description) BETWEEN 1 AND 500),
+  quantity          INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 10000),
+  unit_amount_cents INTEGER NOT NULL CHECK (unit_amount_cents BETWEEN 0 AND 1000000000)
+) STRICT;
+
+CREATE UNIQUE INDEX idx_invoice_items_invoice_id_position ON invoice_items (invoice_id, position);
+```
+
+- `STRICT` makes SQLite reject non-integer cents instead of silently storing them as text or real numbers.
+- `ON DELETE RESTRICT` on both foreign keys protects financial history. A user who has invoices can't be deleted, and nothing cascades.
+- Totals are not stored. Queries compute them with `SUM(quantity * unit_amount_cents)`. When issuing exists, a frozen `total_cents` column can be added at that point.
+
+## 2. Data access
+
+**New `lib/auth/session.ts`** (starts with `import "server-only"`, which means adding the `server-only` package):
+
+```ts
+export async function getSession(): Promise<{ userId: string } | null> { return null; }
+```
+
+Until a login provider is chosen, it always returns null, so every invoice page and action denies access. Tests replace it with `vi.mock`.
+
+**New `lib/db/queries/invoices.ts`**, built like `projects.ts`:
+
+```ts
+export function invoicesForSession({ userId }: { userId: string }) {
+  if (!userId) throw new Error("Authentication required");
+  return { list, get, createDraft, archive };
+}
+```
+
+- **`list({ includeArchived })`:** returns `InvoiceSummaryRow[]` (`id, number, customer_name, currency, created_at, archived_at, total_cents`). It uses a `LEFT JOIN` + `GROUP BY` with `WHERE i.user_id = ?`, and archived invoices are hidden by default. The archived filter picks between two fixed SQL strings; nothing is built from user input.
+- **`get(id)`:** looks up the invoice with `WHERE user_id = ? AND id = ?`, then the items with `JOIN invoices … WHERE invoices.user_id = ? AND invoice_id = ? ORDER BY position`. It returns `InvoiceDetail | undefined`, so another user's invoice looks exactly like a missing one.
+- **`createDraft(input: InvoiceDraftInput)`:** runs as `db.transaction(() => {...}).immediate()`. Inside, it gets `COALESCE(MAX(number), 0) + 1 … WHERE user_id = ?`, inserts the invoice using `userId` from the session, then inserts each item with `position = index`. The IMMEDIATE lock plus the unique index mean two requests can't get the same number. Because nothing is ever deleted, numbers are never reused. The callback is synchronous and makes no network calls.
+- **`archive(id)`:** `UPDATE invoices SET archived_at = ? WHERE user_id = ? AND id = ? AND archived_at IS NULL`. Returns `changes === 1`.
+- All statements are typed, e.g. `db.prepare<[string, string], InvoiceRow>(…)`, and every value is a bound parameter.
+
+**New `lib/money.ts`** (no database or env imports, so client code can use it too):
+- `formatCents(cents, currency)` using `Intl.NumberFormat`
+- `formatInvoiceNumber(n)` → `INV-0001`
+
+**`scripts/seed.mjs`:** add one demo draft invoice with fixed UUIDs and `ON CONFLICT (id) DO NOTHING`, inside the existing transaction, so running the seed twice is still safe.
+
+## 3. Validation: `app/dashboard/invoices/schema.ts` (Zod 4)
+
+- **`MoneySchema`:** takes a string, trims it, and must match `^\d{1,8}(\.\d{1,2})?$`. It converts to cents by splitting the string at the decimal point, with no floats, so `"0.1"` becomes `10`. It rejects `-1`, `1e3`, `1.005` and anything over the limit.
+- **`LineItemSchema`:** `{ description: trimmed 1–500, quantity: z.coerce.number().int().min(1).max(10000), unitAmountCents: MoneySchema }`.
+- **`InvoiceDraftSchema`:** `{ customerName: trimmed 1–200, items: z.array(LineItemSchema).min(1).max(100) }`. Currency is always `"USD"` on the server and is not read from the form.
+- **`invoiceDraftFromFormData(data)`:** turns `getAll("description")`, `getAll("quantity")` and `getAll("unitAmount")` into item objects. If the three lists have different lengths, the form is rejected. Fields that aren't expected, including any `user_id`, are ignored.
+- **`InvoiceIdSchema = z.uuid()`:** checks route params and the archive form's hidden id.
+
+## 4. Actions, pages and components
+
+**`app/dashboard/invoices/actions.ts`** (`"use server"`):
+- **`createInvoice(prev: State, data: FormData): Promise<State>`**, in this order:
+  1. `getSession()`; if null, return `{ error: "Sign in required" }`.
+  2. Parse the form; if invalid, return the first safe error message.
+  3. `invoicesForSession(session).createDraft(...)`.
+  4. `revalidatePath("/dashboard/invoices")`, then `redirect` to the new invoice.
+- **`archiveInvoice(data: FormData): Promise<void>`:** checks the session, validates the id, archives, then calls `revalidatePath` for both the list and the detail page. If `archive` returns false, it calls `notFound()`.
+- Unexpected errors are not caught here; they go to the route error boundary.
+
+**Pages:** all Server Components with `export const dynamic = "force-dynamic"`. Each checks the session before any query. If there's no session, it calls `notFound()` (reversible; becomes a redirect to sign-in once a provider exists).
+- `app/dashboard/invoices/page.tsx`: table showing number, customer, total, created date and an archived badge, with a "show archived" toggle via `searchParams`. Next 15 requires awaiting `searchParams`; the value is then checked with Zod.
+- `app/dashboard/invoices/new/page.tsx`: renders `<InvoiceForm />`.
+- `app/dashboard/invoices/[id]/page.tsx`: awaits `params`, checks it with `InvoiceIdSchema` (invalid id → `notFound()`), shows the line items and total, and has an archive `<form action={archiveInvoice}>` with a hidden id.
+- `app/dashboard/invoices/error.tsx`: client error boundary that shows a generic message.
+
+**Client components** (`"use client"`):
+- **`invoice-form.tsx`:** the `useActionState` pattern from CLAUDE.md, with `<p role="alert">` for errors.
+- **`line-items-fields.tsx`:** add/remove rows in local state, plus a live total preview using `formatCents`. The preview is display-only; the server always recalculates.
+- These get only serializable props and never import `lib/db` or `lib/env`.
+- If `components/ui/` doesn't have shared primitives yet (button, field, money cell), I'd add them there and reuse the existing Tailwind styles.
+
+## 5. Tests
+
+**`tests/migrate.test.ts`** (extend):
+- Expect `invoices` and `invoice_items` in the table list. The existing ledger-order and idempotency checks will cover `0002` automatically.
+- Check the database constraint error codes:
+  - negative cents or quantity 0 → `SQLITE_CONSTRAINT_CHECK`
+  - unknown `user_id` → `SQLITE_CONSTRAINT_FOREIGNKEY`
+  - duplicate `(user_id, number)` → `SQLITE_CONSTRAINT_UNIQUE`
+  - deleting a user who has invoices, or an invoice that has items → `SQLITE_CONSTRAINT_TRIGGER` (RESTRICT)
+  - `'12.5'` stored in a cents column → rejected because the table is STRICT
+- **Upgrade path:** in a temp directory, apply only `0001`, insert a user and a project, then apply the real folder. Old rows survive and `0002` is recorded.
+
+**`tests/invoices.test.ts`** (same `vi.mock("../lib/db/index")` setup, two owners):
+- Alice and Bob each start numbering at 1, and numbers go up independently.
+- Totals are correct to the cent.
+- Bob gets `undefined` from `get` on Alice's invoice, `false` from `archive`, and her items never appear in his `list`.
+- Archived invoices are hidden by default and shown with `includeArchived`.
+- An item that fails partway through (inserted directly, bypassing Zod) rolls back the whole invoice, and that number is not used up.
+
+**`app/dashboard/invoices/schema.test.ts`:** money parsing edge cases, trimming, item count limits, lists of different lengths, and a stray `user_id` field being ignored.
+
+**`app/dashboard/invoices/actions.test.ts`:**
+- Mock `getSession`, `next/cache` and `next/navigation`.
+- No session → error state and no rows written.
+- Invalid input → error state.
+- A forged owner field still saves the session user as owner.
+- Archiving someone else's invoice → `notFound` and the row is unchanged.
+
+**DOM tests (optional):** a jsdom test for adding and removing line rows. This would add `@testing-library/react`, `@testing-library/dom` and `jsdom` as dev dependencies, with `// @vitest-environment jsdom` in that file only. I'd defer this unless the form logic grows.
+
+## 6. Before handoff
+
+1. Run `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`.
+2. Run `npm run db:migrate` against a fresh temporary `DATABASE_PATH`.
+3. Run it again against a copy of the current dev database made with `await db.backup(...)`, so the migration is tested on the real previous schema without touching the working database.
+4. Run the seed twice to confirm it's safe to repeat.
+
+Until a session provider is configured, every invoice route will return 404 by design. Only the tests can reach the feature.
