@@ -912,8 +912,7 @@ class TestProtocolAndLogging(unittest.TestCase):
 
 
 class TestInstallCleanHome(unittest.TestCase):
-    """C2 regression: the two documented installation commands must work
-    on an empty home directory (no ~/.claude, no ~/.claude/hooks)."""
+    """The documented installer must work even without ~/.claude."""
 
     def _fake_home_env(self, home):
         env = dict(os.environ)
@@ -926,19 +925,30 @@ class TestInstallCleanHome(unittest.TestCase):
             env["HOME"] = str(home)
         return env
 
+    def test_invalid_settings_leave_installed_copy_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            script = home / ".claude" / "hooks" / HOOK_SCRIPT.name
+            script.parent.mkdir(parents=True)
+            script.write_bytes(b"# local version")
+            settings = home / ".claude" / "settings.json"
+            settings.write_bytes(b"{broken")
+            proc = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--install"],
+                capture_output=True, env=self._fake_home_env(home))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(script.read_bytes(), b"# local version")
+            self.assertEqual(settings.read_bytes(), b"{broken")
+
     def test_readme_install_steps_on_empty_home(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
             env = self._fake_home_env(home)
-            # step 1 of the README: create the directory, copy the script in
             hooks_dir = home / ".claude" / "hooks"
-            hooks_dir.mkdir(parents=True)
-            shutil.copy2(str(HOOK_SCRIPT), str(hooks_dir / "block_destructive.py"))
-            # step 2 of the README: --install with no extra arguments
+            installed = hooks_dir / HOOK_SCRIPT.name
             proc = subprocess.run(
-                [sys.executable,
-                 str(hooks_dir / "block_destructive.py"), "--install"],
+                [sys.executable, str(HOOK_SCRIPT), "--install"],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", env=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -948,6 +958,18 @@ class TestInstallCleanHome(unittest.TestCase):
             entries = data["hooks"]["PreToolUse"]
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["matcher"], "Bash|PowerShell")
+            self.assertEqual(installed.read_bytes(), HOOK_SCRIPT.read_bytes())
+            handler = entries[0]["hooks"][0]
+            self.assertEqual(handler["args"], [str(installed.resolve())])
+            original = settings.read_bytes()
+            installed.write_text("# older version", encoding="utf-8")
+            for source in (HOOK_SCRIPT, installed):
+                update = subprocess.run(
+                    [sys.executable, str(source), "--install"],
+                    capture_output=True, env=env)
+                self.assertEqual(update.returncode, 0, update.stderr)
+                self.assertEqual(installed.read_bytes(), HOOK_SCRIPT.read_bytes())
+                self.assertEqual(settings.read_bytes(), original)
             # and the hook actually blocks when run from the installed copy
             blocked_log = home / ".claude" / "hooks" / "blocked.log"
             env["BLOCK_DESTRUCTIVE_LOG"] = str(blocked_log)
@@ -1070,12 +1092,187 @@ class TestClientAndShellRegressions(unittest.TestCase):
     def check_commands(self, commands, expected, tool="Bash"):
         for command in commands:
             with self.subTest(command=command):
-                proc = run_hook_process(command, tool=tool)
-                self.assertEqual(proc.returncode, expected, proc.stderr)
-                if expected:
-                    self.assertIn("BLOCKED", proc.stderr)
-                else:
-                    self.assertEqual(proc.stderr, "")
+                with tempfile.TemporaryDirectory() as tmp:
+                    log = Path(tmp) / "blocked.log"
+                    proc = run_hook_process(command, tool=tool, env_extra={
+                        "BLOCK_DESTRUCTIVE_LOG": str(log)})
+                    self.assertEqual(proc.returncode, expected, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+                    if expected:
+                        self.assertIn("BLOCKED", proc.stderr)
+                        self.assertIn("Do not retry the destructive operation through Claude Code",
+                                      proc.stderr)
+                        entry = json.loads(log.read_text(encoding="utf-8"))
+                        self.assertEqual(entry["event"], "blocked")
+                        self.assertEqual(entry["command"], command)
+                    else:
+                        self.assertEqual(proc.stderr, "")
+                        self.assertFalse(log.exists())
+
+    def test_sql_heredoc_preserves_identifiers_and_newlines(self):
+        self.check_commands([
+            "mysql <<'SQL'\nTRUNCATE `logs`;\nSQL",
+            "mysql <<'SQL'\nTRUNCATE `demo`;\nSQL",
+            "psql <<'SQL'\nTRUNCATE \"-demo\";\nSQL",
+            "psql -n <<'SQL-END.1'\n-- deployment\nDELETE\nFROM \"where\";\nSQL-END.1",
+            "psql <<'SQL'\nDELETE FROM demo RETURNING 'where';\nSQL",
+            "sqlite3 app.db <<- 'END'\n\tDELETE FROM [where];\n\tEND",
+            "Invoke-Sqlcmd <<'SQL'\n-- migration\nDROP TABLE demo;\nSQL",
+            "<<'SQL' psql -X\nTRUNCATE demo;\nSQL",
+        ], 2)
+        self.check_commands([
+            "psql <<'SQL'\nSELECT 'DROP TABLE demo';\nSQL",
+            "psql <<EOF\nSELECT 'TRUNCATE demo';\nEOF",
+            "psql <<'SQL'\nSELECT \"DELETE FROM demo\";\nSQL",
+            "psql <<SQL\nDELETE FROM demo -- scope\nWHERE id=1;\nSQL",
+            "mysql <<'SQL'\nSELECT `DROP TABLE demo`;\nSQL",
+        ], 0)
+
+    def test_heredoc_expansion_and_command_boundaries(self):
+        self.check_commands([
+            "cat <<EOF\n'$(git push --force)'\nEOF",
+            "cat <<EOF\n`rm -rf demo`\nEOF",
+            "cat <<A <<'B'\n$(rm -rf demo)\nA\ntext\nB",
+            "psql <<'A' <<'B'\nSELECT 1;\nA\nTRUNCATE demo;\nB",
+            "cat <<'EOF'\nhello\nEOF\nrm -rf demo",
+            "cat <<'EOF' | git push --force\nhello\nEOF",
+            "bash <<'EOF'\necho ok\nrm -rf demo\nEOF",
+        ], 2)
+        self.check_commands([
+            "cat <<'EOF'\n$(rm -rf demo)\nEOF",
+            "cat <<\\EOF\n`git push --force`\nEOF",
+            "cat <<EOF\n\\$(git push --force)\nEOF",
+            "cat <<'EOF'\necho ok; rm -rf demo\nEOF",
+            "git push <<EOF\n--force\nEOF",
+            "psql <<'A' <<'B'\nTRUNCATE demo;\nA\nSELECT 1;\nB",
+        ], 0)
+
+    def test_literal_sql_pipeline(self):
+        self.check_commands([
+            'echo "DROP TABLE demo" | psql',
+            'printf "DELETE FROM demo;" | sqlite3 app.db',
+            "printf '%s' 'DELETE FROM demo' | psql",
+        ], 2)
+        self.check_commands([
+            'echo "DROP TABLE demo" | cat',
+            'echo "DROP TABLE demo" | psql -c "SELECT 1"',
+            'printf "DELETE FROM demo;" | sqlite3 app.db "SELECT 1"',
+            'echo "SELECT \'DROP TABLE demo\'" | psql',
+            "printf '%s' 'DELETE FROM demo WHERE id=2' | psql",
+        ], 0)
+
+    def test_bash_case_and_wrapper_arguments(self):
+        self.check_commands([
+            "case x in x) rm -rf demo;; esac",
+            "sudo --user=root rm -rf demo",
+            "env -u FOO rm -rf demo",
+            "sh -c 'rm -rf demo' _ 'echo ok'",
+            "bash -C -c 'rm -rf demo'",
+        ], 2)
+        self.check_commands([
+            "case x in x) echo 'rm -rf demo';; esac",
+            "sudo --user=root echo rm -rf demo",
+            "env -u FOO echo rm -rf demo",
+            "sh -c 'echo ok' _ 'rm -rf demo'",
+        ], 0)
+
+    def test_powershell_parenthesized_arguments(self):
+        self.check_commands([
+            "git push ('--force') origin main",
+            "git ('push') --force origin main",
+            "git push @('--force','origin','main')",
+            "git push @('--force') origin main",
+            "git push @(\n'--force',\n'origin',\n'main'\n)",
+            "psql -c ('DROP TABLE demo')",
+            "psql -c ('DELETE FROM demo')",
+            "psql -c ('TRUNCATE demo')",
+            "Invoke-Sqlcmd -Query ('DROP TABLE demo')",
+            "Invoke-Sqlcmd -Query ('-- plan\nDROP TABLE demo')",
+            "& ('git') push ('--force')",
+            "mysql -e ('TRUNCATE TABLE demo')",
+            "sqlite3 db ('DELETE FROM demo')",
+            "Write-Output (git push --force)",
+            "git push -o ('ci') --force",
+        ], 2, "PowerShell")
+        self.check_commands([
+            "psql -c ('DELETE FROM demo WHERE id=2')",
+            "Write-Output ('DROP TABLE demo')",
+            "Write-Output ('git push --force')",
+            "Write-Output ('rm') ('-rf')",
+            "Write-Output @('rm','-rf')",
+            "@('rm','-rf')",
+            "if ('rm','-rf') { Write-Output ok }",
+            'git push ("--force-with-lease")',
+            "git push -o ('--force')",
+            "git push (Write-Output 'ok' | Out-Null)",
+        ], 0, "PowerShell")
+
+    def test_powershell_block_invocation_context(self):
+        body = "{ if ($true) { Write-Output ok }; git push --force }"
+        self.check_commands([
+            "1 | ForEach-Object -Verbose " + body,
+            "$r = switch (1) { 1 " + body + " }",
+            "$r = switch -Regex ('x')\n{ 'x' " + body + " }",
+            "1 | Where-Object -Verbose " + body,
+            "1 | ForEach-Object -Proc " + body,
+            "Invoke-Command -NoNewScope " + body,
+            "$r = ForEach-Object -InputObject 1 -Process " + body,
+            "$r = Invoke-Command -ScriptBlock " + body,
+            "& (" + body + ")", ". (" + body + ")",
+            body + ".InvokeReturnAsIs()",
+        ], 2, "PowerShell")
+        self.check_commands([
+            "1 | ForEach-Object -Verbose { Write-Output ok }",
+            "$r = switch (1) { 1 { Write-Output 'git push --force' } }",
+            "Write-Output -Verbose " + body,
+            "Write-Output 'ForEach-Object' " + body,
+            "Write-Output ('x') " + body,
+            "$r = (" + body + ")",
+            "Write-Output ok; " + body,
+            "if ($true) { " + body + " }",
+        ], 0, "PowerShell")
+
+    def test_sql_returning_is_too_late_for_where(self):
+        self.check_commands([
+            'DELETE FROM "where"',
+            "psql -c 'DELETE FROM demo RETURNING 1 AS where'",
+            "psql -c 'DELETE FROM demo RETURNING 1 AS where, 2 AS x'",
+        ], 2)
+        self.check_commands([
+            'DELETE FROM "where" WHERE id=1',
+            "psql -c 'DELETE FROM demo WHERE id=1 RETURNING 1 AS where'",
+            "psql -c 'DELETE FROM demo WHERE id IN (SELECT id FROM keep) RETURNING id'",
+        ], 0)
+
+    def test_sql_backslash_escapes_and_unicode_tags(self):
+        self.check_commands([
+            "psql -c \"SELECT E'it\\\\'s'; DROP TABLE demo\"",
+            "mysql -e \"SELECT 'it\\\\'s ok'; DELETE FROM demo\"",
+            "psql <<'SQL'\nSELECT 'path\\'; DROP TABLE demo;\nSQL",
+            "psql <<'SQL'\nSELECT E'path\\\\'; TRUNCATE demo;\nSQL",
+        ], 2)
+        self.check_commands([
+            "psql -c \"SELECT e'it\\'s DROP TABLE demo'\"",
+            "mysql -e \"SELECT 'it\\\\'s DELETE FROM demo'\"",
+            "psql -c 'SELECT $città$DROP TABLE demo$città$'",
+        ], 0)
+
+    def test_truncate_statement_position(self):
+        self.check_commands([
+            "psql -c 'SELECT 1; /* comment */ TRUNCATE ONLY \"logs\"'",
+            "psql -c 'TRUNCATE\"demo\"'",
+            "mysql -e 'TRUNCATE TABLE `demo`'",
+        ], 2)
+        self.check_commands([
+            "TRUNCATE",  # no target
+            "psql -c 'SELECT 1 AS truncate LIMIT 1'",
+            "psql -c 'SELECT truncate FROM demo'",
+            "psql -c 'SELECT 1 AS truncate UNION ALL SELECT 2'",
+            "psql -c 'SELECT 1 AS truncate, 2 AS other'",
+            "psql -c 'SELECT\ntruncate FROM demo'",
+            "psql truncate user -c 'SELECT 1'",
+            "mysql -e 'SELECT TRUNCATE (1.234, 2)'",
+        ], 0)
 
     def test_psql_command_options(self):
         self.check_commands([

@@ -36,32 +36,29 @@ Text that **is** executed is analysed recursively:
 (`psql <<EOF` / `DELETE FROM t` / `EOF`), PowerShell here-strings
 (`Invoke-Sqlcmd -Query @"` / `DROP TABLE x` / `"@`).
 
-## Installation (2 commands)
+## Installation (one command)
 
-macOS / Linux:
+From the directory containing `block_destructive.py`, run the command for
+your platform.
+
+**macOS / Linux**
 
 ```bash
-mkdir -p ~/.claude/hooks && cp block_destructive.py ~/.claude/hooks/
-python3 ~/.claude/hooks/block_destructive.py --install
+python3 block_destructive.py --install
 ```
 
-Windows (PowerShell):
+**Windows (PowerShell)**
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "$HOME\.claude\hooks" | Out-Null; Copy-Item block_destructive.py "$HOME\.claude\hooks\"
-python "$HOME\.claude\hooks\block_destructive.py" --install
+python block_destructive.py --install
 ```
 
-Both steps work on an empty home directory: the first command creates
-`~/.claude/hooks/` when it does not exist yet, and `--install` creates the
-settings directory on its own.
-
-`--install` registers the hook in `~/.claude/settings.json` under
-`hooks.PreToolUse` with the matcher `Bash|PowerShell`, in the **exec form**
-(`command` = the Python executable, `args` = `[the script path]`, per the
-[hook command fields](https://code.claude.com/docs/en/hooks)): the path is
-never embedded in one command string, so no shell (Git Bash on Windows, the
-default hook shell) can re-parse or eat its backslashes.
+The installer creates `~/.claude/hooks/` even on an empty home, copies or
+updates `block_destructive.py` there, and registers the installed copy in
+`~/.claude/settings.json`. It uses the `hooks.PreToolUse` matcher
+`Bash|PowerShell` and the [exec form](https://code.claude.com/docs/en/hooks)
+with the Python executable in `command` and the script path in `args`.
+This keeps backslashes, spaces and literal dollar signs intact on Windows.
 
 Running the installer again leaves a matching synchronous handler unchanged.
 A background handler (`async` or
@@ -75,8 +72,9 @@ The installer migrates older single-string registrations in place, keeping
 handler options such as `timeout`, `statusMessage` and `onFailure`. It backs
 up existing settings to `settings.json.bak` before writing changes.
 
-To install it for a single project instead, point `--settings` at the project
-file (and `--script-path` at wherever you keep the script):
+Supplying `--settings` or `--script-path` registers an existing script
+without copying it. For a project-only installation, keep the script in the
+project and run the following command from its directory.
 
 ```bash
 python3 block_destructive.py --install --settings .claude/settings.json --script-path "$PWD/block_destructive.py"
@@ -124,7 +122,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 195 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 205 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -132,9 +130,11 @@ cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
 `eval`, `xargs`, `docker exec`, heredocs), multiline commands (the C1
 regression: a plain newline must never disable the check), SQL comments,
 quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
-query flags and SQL values that start with a dash, `git push -o` option values
+query flags, quoted heredoc identifiers, SQL escapes, RETURNING aliases,
+TRUNCATE columns, SQL values that start with a dash, `git push -o` option values
 (including attached values with dashes), PowerShell script blocks
-(command position vs. data/assignment) and `-Recurse:$true` switches, bash
+(including assigned `switch` expressions and common cmdlet options), parenthesized
+arguments, literal arrays and `-Recurse:$true` switches, bash
 loop headers as data, the hook protocol end-to-end (stdin JSON, exit codes,
 stderr message, structured log, JSON output mode), protocol-error and
 internal-error logging, UTF-8 commands, concurrent logging, the escape hatch,
@@ -180,15 +180,21 @@ generated registration** (direct argv and, on Windows, through Git Bash).
 - SQL patterns are checked when the command runs through a known DB client
   (extend `DB_CLIENTS` in the script to add more) or as a bare statement
   typed straight into the shell (`drop table x`, `delete from t`); SQL hidden
-  in files, scripts, or piped into unlisted clients is out of scope. Dialect
+  in files or dynamically generated scripts is out of scope. The hook
+  reads SQL heredocs directly. In Bash it also checks simple literal
+  `echo` and `printf` pipelines into `psql`, `mysql`, `mariadb`, `sqlite3`
+  or `duckdb` with at most a database name. Dialect
   details are client-dependent (`#` is a comment only for the MySQL family,
-  dollar quoting only for PostgreSQL). The hook recognises common client
+  dollar quoting only for PostgreSQL). Backslash escapes assume MySQL's
+  default mode and PostgreSQL's `E'...'` strings. The hook recognises common client
   flags including `psql -c` / `--command` and `mysql -e` / `--execute`,
   with attached or separate arguments. Other clients use a shared subset
   of options. Unusual options and dynamically constructed SQL can be missed.
 - A bare `truncate` command with any flag-like argument is treated as the
   coreutils utility, not as SQL (`truncate --help`, `truncate -s 1M img`
-  pass; `TRUNCATE(x, d)` inside a client query is the numeric function).
+  pass). The SQL detector requires a target and a statement boundary
+  (start of input or a semicolon). This leaves columns, aliases and the
+  numeric `TRUNCATE(x, d)` function alone.
 - SQL `WHERE` detection ignores comments and quoted literals: a `WHERE`
   inside `-- ...`, `# ...`, `/* ... */` or `'...'` does not count as a real
   clause, and destructive words inside a quoted literal are not treated as
@@ -200,10 +206,9 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   `ForEach-Object -Process` and `Where-Object -FilterScript`. Blocks passed
   to `Write-Output` or stored in a variable are data. The hook cannot
   follow a variable to a later invocation or resolve custom invokers.
-- Option values that swallow the following command are a known limit of
-  every wrapper scan: `sudo --user=root rm -rf demo` and a command placed
-  right after a heredoc/here-string delimiter can pass (documented, distinct
-  from the C1 newline crash, which is fixed and regression-tested).
+- Wrapper and redirection support is partial. For example, `nice -n 10`
+  before a command or a command immediately following a PowerShell
+  here-string can hide it from the parser.
 - `git push --force-with-lease` and refspec force (`git push origin +main`)
   are allowed; the issue only asks for `--force` / `-f`.
 - The hook is a guardrail that complements Claude Code's permission system,
