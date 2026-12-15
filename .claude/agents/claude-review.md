@@ -37,19 +37,22 @@ JSON object, no prose and no code fences:
 }
 ```
 
-- `summary`: exactly 2 or 3 strings, each one complete sentence ending with
-  `.`, `!` or `?`, describing what the pull request does and why. No
-  newlines and no period followed by a space inside a sentence (no
-  abbreviations like `e.g.` or `i.e.`, and never two sentences in one
-  string): sentences are counted by periods.
-- `risks`: 1 or more non-empty strings (one idea each, no newlines); exactly
-  `["None identified."]` if there are none.
-- `suggestions`: 1 or more non-empty strings (no newlines); exactly
-  `["None."]` if there are none.
-- `confidence`: exactly one of `"Low"`, `"Medium"`, `"High"`.
+Use exactly the four keys shown above, each once. Return valid JSON without
+extra text, duplicate keys, `NaN` or infinities.
 
-The CLI validates this structure automatically and renders the final
-Markdown, so the format is guaranteed by the tool, not by you improvising.
+- Write `summary` as 2 or 3 strings describing what changed and why. Give
+  each string one sentence with at least two words containing letters or
+  digits. End it with `.`, `!` or `?`. Internal dots in paths, identifiers
+  and versions are fine. Avoid periods followed by whitespace, including
+  abbreviations like `e.g.`, and internal `!` or `?` outside HTTP(S) URLs.
+- Give `risks` and `suggestions` at least one item each, one idea per item.
+  Use `["None identified."]` for no risks and `["None."]` for no suggestions.
+- Set `confidence` to `"Low"`, `"Medium"` or `"High"`.
+- Use visible, single-line plain text containing letters or digits in each
+  item. Avoid control and invisible characters, HTML tags and entities,
+  Markdown headings, quotes, lists, links, images and code fences.
+
+The CLI validates the JSON and renders the Markdown.
 
 When producing the review directly (no CLI orchestrator), output Markdown
 with EXACTLY these sections, in this order:

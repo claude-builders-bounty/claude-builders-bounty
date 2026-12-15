@@ -89,11 +89,10 @@ fences, matching exactly this contract:
 Contract rules (validated automatically; invalid output is rejected):
 - "summary": an array of EXACTLY 2 or 3 strings. Each string is one complete
   sentence ending with ".", "!" or "?" and describing what this pull request
-  does and why. No newlines, and no sentence-ending punctuation followed by
-  a space inside the string (no abbreviations like "e.g. " or "i.e. ", and
-  never two sentences in one string): sentences are counted by '.', '!'
-  and '?', so this is a hard requirement: 1, 4 or more sentences are
-  invalid.
+  does and why. Use at least two words per sentence. Internal dots in paths,
+  identifiers and versions and query strings in URLs are fine. Do not join
+  sentences, use internal "!" or "?" outside URLs, or follow a period with
+  whitespace inside a sentence (avoid abbreviations like "e.g. ").
 - "risks": an array of 1 or more non-empty strings (bulleted-list items, one
   idea each, no newlines): correctness, security, performance or compatibility
   risks, referencing file names from the diff. If there are none, use exactly
@@ -110,11 +109,9 @@ Contract rules (validated automatically; invalid output is rejected):
   duplicate keys.
 - The JSON object must contain EXACTLY the four keys summary, risks,
   suggestions and confidence - no extra keys.
-- Every string must be plain single-line text: no control characters, no
-  zero-width or invisible characters, and no ``` or ~~~ fence
-  delimiters. Each summary string must be a real sentence of at least
-  two words, and sentence-ending punctuation ('.', '!' or '?') must be
-  followed by a space or end the string.
+- Use visible, single-line plain text with letters or numbers in every item.
+  No control or invisible characters, HTML tags or entities, Markdown headings,
+  quotes, lists, links, images, or fence delimiters (``` or ~~~).
 """
 
 DATA_BEGIN = "==================== BEGIN PULL REQUEST DATA ===================="
@@ -281,7 +278,7 @@ def _api_call(url, method="GET", payload=None,
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read()
-            except http.client.HTTPException:
+            except (http.client.HTTPException, OSError):
                 body = b""
             detail = _decode_body(body)
             if exc.code == 429 and attempt < attempts:
@@ -393,16 +390,17 @@ def _git_unquote(quoted):
 def _split_diff_header(first_line):
     """Return the b-side path of a 'diff --git' header, decoding git quotes.
 
-    git does not quote paths containing spaces, so when the strict pattern
-    fails, fall back to the first " b/" separator after "diff --git a/".
-    A path that itself contains " b/" cannot be recovered this way; the
-    GitHub API filenames (known_names) disambiguate those.
+    For an unquoted path with spaces, check for identical a/ and b/ names
+    before trying the first separator. Renames have explicit metadata.
     """
     match = _DIFF_HEADER.match(first_line)
     if not match:
         prefix = "diff --git a/"
         if first_line.startswith(prefix):
             rest = first_line[len(prefix):]
+            mid = (len(rest) - 3) // 2
+            if mid > 0 and rest == rest[:mid] + " b/" + rest[:mid]:
+                return rest[:mid]
             sep = rest.find(" b/")
             if sep > 0:
                 return rest[sep + 3:]
@@ -445,11 +443,35 @@ def _chunk_is_binary(chunk):
             or chunk.split("\n", 1)[0].strip() == "unknown")
 
 
+def _patch_path(chunk):
+    """Read Git's single-path headers, stopping before any hunk content."""
+    old_path = destination = None
+    for match in re.finditer(r"[^\n]+", chunk):
+        line = match.group()
+        if line.startswith(("@@", "GIT binary patch", "Binary files ")):
+            break
+        if not line.startswith(("--- ", "+++ ", "rename to ", "copy to ")):
+            continue
+        # Git adds a tab after an unquoted path containing spaces.
+        raw = line.partition(" to ")[2] if line.startswith(("rename ", "copy ")) else line[4:]
+        raw = raw.split("\t", 1)[0].rstrip("\r")
+        path = _git_unquote(raw[1:-1]) if raw.startswith('"') and raw.endswith('"') else raw
+        if line.startswith("--- "):
+            old_path = path[2:] if path.startswith("a/") else path
+        elif line.startswith("+++ "):
+            if path == "/dev/null":
+                return old_path
+            return path[2:] if path.startswith("b/") else path
+        else:
+            destination = path
+    return destination
+
+
 def split_diff_by_file(diff_text, known_names=None):
     """Split a unified diff into per-file sections keyed by the b/ path.
 
-    known_names (the GitHub API filenames) is used to disambiguate paths the
-    strict header pattern cannot parse, such as names containing spaces.
+    Prefer the patch destination (source for deletions), then rename/copy
+    metadata, then the diff header with GitHub filenames as a fallback.
     """
     known = [name for name in (known_names or []) if name]
     sections = {}
@@ -459,9 +481,11 @@ def split_diff_by_file(diff_text, known_names=None):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(diff_text)
         chunk = diff_text[start:end]
         first_line = chunk.split("\n", 1)[0]
-        path = _split_diff_header(first_line)
-        if known and (path is None or path not in known):
-            path = _match_known_path(first_line, known) or path
+        path = _patch_path(chunk)
+        if path is None:
+            path = _split_diff_header(first_line)
+            if known and path not in known:
+                path = _match_known_path(first_line, known) or path
         sections[path or "unknown"] = chunk
     return sections
 
@@ -546,11 +570,10 @@ def build_prompt(meta, files, diff_text, total_budget, per_file_budget, body_bud
                 reason = "no matching section in the diff for this path"
             omitted.append((name, status, adds, dels, reason))
             continue
-        if "@@" not in chunk:
-            if _chunk_is_binary(chunk):
-                omitted.append((name, status, adds, dels,
-                                "binary file (no textual patch in the diff)"))
-                continue
+        if _chunk_is_binary(chunk):
+            omitted.append((name, status, adds, dels,
+                            "binary file (no textual patch in the diff)"))
+            continue
         if budget <= 0:
             omitted.append((name, status, adds, dels, "omitted: global size budget exhausted"))
             continue
@@ -645,9 +668,11 @@ def extract_json_object(text):
     return obj
 
 
-_INVISIBLE_CODEPOINTS = frozenset((
-    0x00AD, 0x200B, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064,
-    0xFEFF, 0xFFF9, 0xFFFA, 0xFFFB))
+# Blank glyphs outside Unicode's control and format categories.
+_INVISIBLE_CODEPOINTS = frozenset((0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0))
+_BLOCK_PREFIX = re.compile(r"^(?:[#>]|[-*+]\s|\d+[.)]\s|\[[ xX]\]\s)")
+_HTML = re.compile(r"<[A-Za-z/!?]|&(?:#(?:[xX][\da-fA-F]+|\d+)|[A-Za-z]\w*);")
+_LINK = re.compile(r"!\[|\]\((?!\))|^\[.*?\]:")
 
 _EXPECTED_KEYS = ("summary", "risks", "suggestions", "confidence")
 
@@ -666,8 +691,13 @@ def _text_problems(value, label):
             return ["%s contains a control character (U+%04X)" % (label, code)]
         if 0xD800 <= code <= 0xDFFF:
             return ["%s contains an isolated surrogate (U+%04X)" % (label, code)]
-        if code in _INVISIBLE_CODEPOINTS or unicodedata.category(char) == "Cf":
+        if code in _INVISIBLE_CODEPOINTS or unicodedata.category(char) in ("Cf", "Zl", "Zp"):
             return ["%s contains an invisible character (U+%04X)" % (label, code)]
+    if not any(char.isalnum() for char in value):
+        return ["%s must contain visible letters or numbers" % label]
+    value = value.strip()
+    if _BLOCK_PREFIX.match(value) or _HTML.search(value) or _LINK.search(value):
+        return ["%s contains HTML or Markdown structure" % label]
     if "```" in value or "~~~" in value:
         return ["%s contains a Markdown code-fence delimiter" % label]
     return []
@@ -727,30 +757,24 @@ def validate_structured(review):
                 problems.append(
                     "summary sentence does not end with '.', '!' or '?'")
                 break
-            if not re.search(r"[A-Za-z0-9]", sentence):
-                problems.append("%s has no alphanumeric content" % label)
+            words = [word for word in sentence.split() if any(c.isalnum() for c in word)]
+            if len(words) < 2:
+                problems.append("%s must contain at least two words" % label)
                 break
-            if len(sentence.split()) < 2:
-                problems.append(
-                    "%s is a single word: write a real sentence" % label)
+            # A dot within a token is normal in filenames, identifiers and
+            # versions. Check whitespace boundaries before masking URLs so
+            # a URL ending a sentence cannot hide a second sentence.
+            if re.search(r"[.!?]\s", sentence):
+                problems.append("%s contains more than one sentence or an abbreviation" % label)
                 break
-            if re.search(r"[.!?]\S", sentence[:-1]):
-                problems.append(
-                    "%s packs sentences together without spaces "
-                    "(sentence-ending punctuation must be followed by "
-                    "whitespace or end the string)" % label)
+            without_urls = re.sub(r"\bhttps?://\S+", "URL", sentence[:-1], flags=re.I)
+            if re.search(r"[!?]", without_urls):
+                problems.append("%s contains internal sentence punctuation" % label)
                 break
-            if len(re.split(r"(?<=[.!?])\s+", sentence)) > 1:
-                problems.append(
-                    "a summary string contains more than one sentence "
-                    "(sentences are counted by '.', '!' or '?' followed by "
-                    "whitespace; no abbreviations, one sentence per string)")
-                break
-            if position == 0 and re.match(r"^(#|>|[-*+]|\d+[.)])\s", sentence):
-                problems.append(
-                    "the first summary sentence starts with a Markdown "
-                    "structure delimiter")
-                break
+        else:
+            # Joining individually valid sentences can form a link definition.
+            if _LINK.search(" ".join(sentence.strip() for sentence in summary)):
+                problems.append("the combined summary contains a Markdown link")
 
     for key in ("risks", "suggestions"):
         found = _list_item_problems(review.get(key), key)
@@ -859,7 +883,7 @@ def run_anthropic_api(prompt, model, timeout):
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read()
-        except http.client.HTTPException:
+        except (http.client.HTTPException, OSError):
             body = b""
         detail = body[:400].decode("utf-8", "replace")
         raise BackendError("Anthropic API HTTP %d: %s" % (exc.code, detail))
@@ -921,38 +945,22 @@ def generate_review(prompt, backend, model, timeout):
 # Posting (idempotent)
 # --------------------------------------------------------------------------
 
-ACTIONS_BOT_LOGIN = "github-actions[bot]"
-
-
 def authenticated_login():
-    """Login of the authenticated GitHub identity (GET /user).
-
-    A GitHub Action installation token (github.token) cannot call GET /user
-    (403 "Resource not accessible by integration"): in that case the
-    identity is the Actions bot, so fall back to matching previous comments
-    authored by "github-actions[bot]" instead of failing the whole post.
-    """
+    """Use a trusted installation login or look up the token's user."""
+    login = os.environ.get("CLAUDE_REVIEW_BOT_LOGIN", "").strip()
+    if login:
+        return login
     try:
         user = api_get_json("https://api.github.com/user")
     except FetchError as exc:
-        if "HTTP 403" in str(exc):
-            log("GET /user is not accessible with this token (installation "
-                "token); matching previous comments by %s" % ACTIONS_BOT_LOGIN)
-            return ACTIONS_BOT_LOGIN
-        raise
-    if not isinstance(user, dict):
-        raise FetchError("unexpected response from GitHub /user")
-    return user.get("login")
+        raise FetchError("cannot identify the GitHub comment author: %s" % exc) from exc
+    if not isinstance(user, dict) or not user.get("login"):
+        raise FetchError("missing login in GitHub /user response")
+    return user["login"]
 
 
 def find_existing_review_comment(owner, repo, number):
-    """Return the id of OUR previous claude-review comment on the PR, or None.
-
-    Only comments authored by the authenticated identity are considered
-    (the Actions bot when GET /user is not accessible with an installation
-    token): a review comment written by another user (even one that happens
-    to contain the marker) must never be overwritten.
-    """
+    """Match both the marker and the configured or authenticated author."""
     login = authenticated_login()
     base = "https://api.github.com/repos/%s/%s/issues/%d/comments" % (
         owner, repo, number)
@@ -967,7 +975,7 @@ def find_existing_review_comment(owner, repo, number):
             if COMMENT_MARKER not in (comment.get("body") or ""):
                 continue
             author = (comment.get("user") or {}).get("login")
-            if login is not None and author == login:
+            if author == login:
                 return comment.get("id")
         if len(comments) < 100:
             return None

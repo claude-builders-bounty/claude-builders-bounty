@@ -117,6 +117,18 @@ strings and fragments are ignored):
 | `--per-file-chars N` | Per-file diff cap in characters (positive integer, default 8000). |
 | `--timeout SECONDS` | LLM call timeout (positive integer, default 300). |
 
+### Comment identity
+
+With `--post`, the CLI matches the review marker and the comment author's
+login. For user tokens it obtains the login from `GET /user`. If that lookup
+fails (including HTTP 403), posting stops with exit code 3.
+
+For installation tokens, set `CLAUDE_REVIEW_BOT_LOGIN` in trusted configuration
+to the bot login that owns the token. This skips `GET /user`. The included
+workflow pairs `github.token` with `github-actions[bot]`. If you change the
+token, update the login too or unset it for a user token. Never take the
+login from PR data.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -145,45 +157,42 @@ Diff truncation is smart, not naive:
   characters, so even 3000-file PRs keep the prompt inside the budget.
 - A PR that is empty or changes only binary files exits 0 with a message and
   no LLM call.
-- Splitting a raw diff: filenames with spaces cannot be recovered from
-  git's unquoted `diff --git` header alone (a path may itself contain
-  ` b/`). The CLI disambiguates with the GitHub API filenames and falls
-  back to the first ` b/` separator, so only paths that literally contain
-  ` b/` can be mis-split without the API list.
+- The CLI reads filenames from the patch headers (`+++`, or `---` for
+  deletions) and rename/copy metadata. If these are absent, it falls back
+  to the `diff --git` line and the GitHub file list. This preserves paths
+  containing spaces, including a literal ` b/` in a filename.
 
 ## GitHub Action
 
 A ready-to-use workflow lives at
-[`.github/workflows/claude-review.yml`](https://github.com/claude-builders-bounty/claude-builders-bounty/blob/opire/bounty-4-claude-review/.github/workflows/claude-review.yml).
-It runs on every `pull_request` event, reviews the PR with the Anthropic API
-backend and posts the result as a comment. To use it in your repository:
+[`.github/workflows/claude-review.yml`](../.github/workflows/claude-review.yml).
+It runs when a pull request is opened, updated with new commits or reopened.
+It uses the Anthropic API and posts the review on same-repository PRs.
+
+To set it up in your repository, follow these steps.
 
 1. Copy the workflow into `.github/workflows/claude-review.yml`.
 2. Copy the whole `claude-review/` directory into your repository as well
-   (the workflow runs `python claude-review/claude-review`), or adjust the
-   path in the workflow's `run:` step to wherever you put the script. The
-   workflow alone is not enough: it calls the CLI. For `pull_request`
-   events the workflow runs the CLI from a checkout of the **base** commit
-   (never from the PR merge), so the base branch must contain the
-   `claude-review/` directory; use `workflow_dispatch` with the `pr_url`
-   input to try it before the branch is merged.
+   (the workflow runs `python claude-review/claude-review`). For
+   `pull_request` events the **base commit** must already contain the CLI.
+   Before the initial merge, test locally with `--dry-run`.
+   [Manual dispatch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+   requires the workflow on the default branch. Supply `pr_url` and select
+   a trusted branch or tag containing the CLI. Its code runs with secrets
+   and the manual run requests posting, even for a URL pointing to a fork PR.
 3. Add an `ANTHROPIC_API_KEY` repository secret. Without it the review step
    prints a warning, skips generation and exits 0 - it never blocks the PR.
-   Repository secrets are never passed to workflows triggered by pull
-   requests **from forks**, so fork PRs are always skipped unless you wire
-   the key in another way.
+   Fork pull requests normally receive no repository secrets, so generation
+   is usually skipped for these events.
 4. The model defaults to `claude-sonnet-5-5` and can be overridden per run
    with the `workflow_dispatch` input `model` (or by editing the workflow
    `env.CLAUDE_REVIEW_MODEL`).
 5. The workflow already sets explicit permissions
-   (`contents: read`, `pull-requests: write`). For PRs opened **from a
-   fork**, GitHub issues a read-only token even when a key is available, so
-   the workflow detects fork PRs (GitHub renders the boolean as lowercase
-   `"true"`) and **never posts** - the review is still generated and
-   uploaded as an artifact. This workflow intentionally does not post on
-   fork PRs even with a write-capable token; if you need a comment on a
-   fork PR, run the CLI manually with a write-capable token (authenticated
-   `gh` or `GITHUB_TOKEN`).
+   (`contents: read`, `pull-requests: write`). On `pull_request` events
+   **from forks**, the script always omits `--post`, even with a writable
+   token. If a review is generated, it is uploaded as an artifact. To
+   comment manually, use the CLI with authenticated `gh` or a writable
+   `GITHUB_TOKEN`.
 6. For `pull_request` events the checkout targets the **base** commit
    (`github.event.pull_request.base.sha`), so the CLI always runs from
    trusted base code instead of the PR merge, and `persist-credentials:
@@ -199,7 +208,7 @@ covers the skip cases).
 ## Claude Code sub-agent
 
 The same review is available natively inside Claude Code as a sub-agent:
-[`.claude/agents/claude-review.md`](https://github.com/claude-builders-bounty/claude-builders-bounty/blob/opire/bounty-4-claude-review/.claude/agents/claude-review.md).
+[`.claude/agents/claude-review.md`](../.claude/agents/claude-review.md).
 It mirrors the CLI behaviour (same output contract, same validation rules,
 same untrusted-data separation).
 

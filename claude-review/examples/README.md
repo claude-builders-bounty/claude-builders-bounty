@@ -21,13 +21,12 @@ python claude-review/claude-review \
     --output claude-review/examples/psf-requests-pr-7513-review.md
 ```
 
-How the format is guaranteed: the model answers with a strict JSON structure
-(an array of exactly 2-3 summary sentences, risk and suggestion lists, and an
-enumerated `Low`/`Medium`/`High` confidence). The CLI validates that
-structure - rejecting extra or missing sentences, empty lists, invalid
-confidence values and prose instead of JSON - and renders the Markdown
-comment itself. Both files below passed that validation; each summary is
-exactly 3 sentences, counted with `re.split(r"(?<=\.)\s+", summary)`.
+The CLI validates the JSON returned by the model and renders the Markdown.
+Both examples have three summary sentences. The regression test
+`test_committed_examples_round_trip` reconstructs the JSON for each file,
+validates it, and checks that both the renderer and CLI reproduce the exact
+Markdown, including the final newline. Run it from the repository root with
+`python -B -m unittest discover -s claude-review/tests -k committed_examples`.
 
 Every technical claim in these reviews was manually checked against the real
 diff and the upstream sources before committing: expressjs/express#7626

@@ -12,12 +12,14 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 import urllib.error
 
@@ -133,8 +135,38 @@ class TestSplitDiff(unittest.TestCase):
 
     def test_git_quoted_path(self):
         line = 'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"'
-        diff = line + "\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        diff = line + '\n--- "a/caf\\303\\251.py"\n+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a\n+b\n'
         self.assertEqual(list(mod.split_diff_by_file(diff)), ["caf\u00e9.py"])
+
+    def test_colliding_spaced_paths_keep_both_patches(self):
+        names = ["foo b/bar.py", "bar.py b/foo b/bar.py"]
+        chunks = [
+            "diff --git a/{0} b/{0}\n--- a/{0}\t\n+++ b/{0}\t\n"
+            "@@ -1 +1 @@\n-before\n+after{1}\n".format(name, i)
+            for i, name in enumerate(names)]
+        diff = "".join(chunks)
+        for known in (None, names):
+            self.assertEqual(mod.split_diff_by_file(diff, known), dict(zip(names, chunks)))
+        prompt, included, total = mod.build_prompt(
+            SYNTHETIC_META, [{"filename": name} for name in names], diff, 8000, 4000)
+        self.assertEqual((included, total), (2, 2))
+        for chunk in chunks:
+            self.assertIn(chunk, prompt)
+
+    def test_deleted_renamed_and_copied_paths(self):
+        deleted = ("diff --git a/foo b/bar.py b/foo b/bar.py\ndeleted file mode 100644\n"
+                   "--- a/foo b/bar.py\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n")
+        renamed = ("diff --git a/old b/new b/name.py\nsimilarity index 100%\n"
+                   "rename from old\nrename to new b/name.py\n")
+        copied = ('diff --git a/old "b/caf\\303\\251.py"\nsimilarity index 100%\n'
+                  'copy from old\ncopy to "caf\\303\\251.py"\n')
+        self.assertEqual(mod.split_diff_by_file(deleted + renamed + copied), {
+            "foo b/bar.py": deleted, "new b/name.py": renamed, "caf\u00e9.py": copied})
+
+    def test_hunk_content_cannot_override_file_path(self):
+        diff = ("diff --git a/x.py b/x.py\n@@ -1 +1 @@\n"
+                "--- a/other.py\n+++ b/other.py\n")
+        self.assertEqual(mod.split_diff_by_file(diff), {"x.py": diff})
 
     def test_unparseable_header_falls_back(self):
         diff = "diff --git something weird here\ncontent\n"
@@ -248,6 +280,41 @@ class TestStructuredValidation(unittest.TestCase):
             review = dict(VALID_REVIEW, summary=summary)
             self.assertTrue(mod.validate_structured(review), summary)
 
+    def test_technical_punctuation_inside_sentences(self):
+        for sentence in ("Fixes app.js.", "Uses Python 3.12.", "Checks app.render.js.",
+                         "Calls handlers[index]().",
+                         "See https://example.com/a?b=1.", "Calls RequestsCookieJar.popitem()."):
+            with self.subTest(sentence=sentence):
+                summary = [sentence, "Tests pass."]
+                self.assertEqual(mod.validate_structured(dict(VALID_REVIEW, summary=summary)), [])
+
+    def test_rejects_short_or_packed_sentences(self):
+        for sentence in ("Retry.", "A .", "One change!Two more.", "Is this?Yes indeed.",
+                         "See https://example.com/a?b=1. Another sentence."):
+            with self.subTest(sentence=sentence):
+                summary = [sentence, "Tests pass."]
+                self.assertTrue(mod.validate_structured(dict(VALID_REVIEW, summary=summary)))
+
+    def test_rejects_block_markup_and_invisible_content_in_all_fields(self):
+        for value in ("<pre> Changes follow.", "<!-- Hidden text.", "## Changes follow.",
+                      ">Changes follow.", "# Heading here.", "- Changes follow.",
+                      "* Changes follow.", "+ Changes follow.", "1. Changes follow.",
+                      "1) Changes follow.", "[ref]: https://example.com",
+                      "[](https://example.com)", "![alt](url)",
+                      "---", "___", "* * *", "\u034f", "\u2800", "\ufe0f", "\u3164",
+                      "&nbsp;", "&#x200b;", "Text\u2028here.", "Text\u2029here."):
+            for key in ("summary", "risks", "suggestions"):
+                with self.subTest(key=key, value=value):
+                    items = [value, "Tests pass."] if key == "summary" else [value]
+                    payload = json.dumps(dict(VALID_REVIEW, **{key: items}))
+                    with self.assertRaises(mod.ValidationError):
+                        mod.parse_model_output(payload)
+
+    def test_sentences_cannot_combine_into_a_link_definition(self):
+        summary = ["[Changes follow.", "More changes]: https://example.com."]
+        with self.assertRaises(mod.ValidationError):
+            mod.parse_model_output(json.dumps(dict(VALID_REVIEW, summary=summary)))
+
     def test_lists_required(self):
         for key in ("risks", "suggestions"):
             for bad in ([], "None identified.", None):
@@ -333,8 +400,13 @@ class TestStructuredValidation(unittest.TestCase):
             with self.assertRaises(mod.ValidationError):
                 mod.extract_json_object(payload)
 
+    def test_non_json_numbers_are_rejected(self):
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(mod.ValidationError):
+                mod.extract_json_object('{"confidence": %s}' % constant)
+
     def test_deep_nesting_is_a_validation_error_not_a_crash(self):
-        deep = "[" * 5000 + "]" * 5000
+        deep = '{"summary":' + "[" * 5000 + "]" * 5000 + '}'
         with self.assertRaises(mod.ValidationError):
             mod.extract_json_object(deep)
 
@@ -425,6 +497,11 @@ class TestApiLayer(unittest.TestCase):
 # --- posting idempotency -----------------------------------------------------
 
 class TestPosting(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_posts_when_no_previous_comment(self):
         with mock.patch.object(mod, "api_get_json",
                                side_effect=[{"login": "bot"},
@@ -467,26 +544,34 @@ class TestPosting(unittest.TestCase):
         post.assert_called_once()
         patch.assert_not_called()
 
-    def test_installation_token_falls_back_to_actions_bot(self):
+    @mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": "github-actions[bot]"})
+    def test_explicit_actions_identity_skips_user_lookup(self):
         comments = [
             {"id": 41, "body": mod.COMMENT_MARKER + " older",
              "user": {"login": "someone-else"}},
             {"id": 42, "body": "x " + mod.COMMENT_MARKER,
              "user": {"login": "github-actions[bot]"}},
         ]
-        err = mod.FetchError("GitHub API HTTP 403 for "
-                             "https://api.github.com/user: "
-                             "Resource not accessible by integration")
-        with mock.patch.object(mod, "api_get_json",
-                               side_effect=[err, comments]), \
-             mock.patch.object(mod.sys, "stderr", io.StringIO()), \
+        with mock.patch.object(mod, "api_get_json", return_value=comments) as get, \
              mock.patch.object(mod, "api_post_json") as post, \
              mock.patch.object(mod, "api_patch_json",
                                return_value={"html_url": "u2"}) as patch:
             url, created = mod.post_review_comment("o", "r", 1, "body")
+        get.assert_called_once_with(
+            "https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=1")
         self.assertFalse(created)
         self.assertIn("/issues/comments/42", patch.call_args[0][0])
         post.assert_not_called()
+
+    def test_user_lookup_403_does_not_infer_identity_or_post(self):
+        for code, body in ((403, b"rate limit"), (502, b"upstream HTTP 403")):
+            with self.subTest(code=code), \
+                 mock.patch.object(mod, "github_token", return_value="token"), \
+                 mock.patch.object(mod.urllib.request, "urlopen",
+                                   side_effect=http_error(code, body)) as request:
+                with self.assertRaisesRegex(mod.FetchError, "HTTP %d .*api.github.com/user" % code):
+                    mod.post_review_comment("o", "r", 1, "body")
+                self.assertEqual(request.call_count, 1)
 
     def test_user_lookup_error_other_than_403_raises(self):
         err = mod.FetchError("GitHub API HTTP 401 for "
@@ -560,6 +645,53 @@ class TestMain(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("binary-only change", err)
 
+    def test_binary_filename_with_hunk_marker_never_calls_backend(self):
+        name = "logo@@2.bin"
+        diff = ("diff --git a/{0} b/{0}\nindex 1111111..2222222 100644\n"
+                "Binary files a/{0} and b/{0} differ\n").format(name)
+        backend = mock.Mock(return_value=json.dumps(VALID_REVIEW))
+        code, out, err = self.run_main(
+            ["--pr", "o/r#1"], resolve_backend=mock.Mock(return_value="api"),
+            fetch=lambda *a: (SYNTHETIC_META, [{"filename": name}], diff),
+            run_anthropic_api=backend)
+        backend.assert_not_called()
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("binary-only", err)
+
+    def test_committed_examples_round_trip(self):
+        examples = Path(TOOL_PATH).parent / "examples"
+        for filename in ("expressjs-express-pr-7626-review.md", "psf-requests-pr-7513-review.md"):
+            with self.subTest(filename=filename):
+                expected = (examples / filename).read_text(encoding="utf-8")
+                summary, risks, suggestions, confidence = expected.split("\n\n")
+                payload = json.dumps({
+                    "summary": re.split(r"(?<=[.!?])\s+", summary.splitlines()[1]),
+                    "risks": [line[2:] for line in risks.splitlines()[1:]],
+                    "suggestions": [line[2:] for line in suggestions.splitlines()[1:]],
+                    "confidence": confidence.split()[-1],
+                })
+                review = mod.parse_model_output(payload)
+                self.assertEqual(mod.render_markdown(review) + "\n", expected)
+                backend = mock.Mock(return_value=payload)
+                code, out, err = self.run_main(
+                    ["--pr", "o/r#1"], fetch=self.synthetic_fetch,
+                    resolve_backend=mock.Mock(return_value="api"), run_anthropic_api=backend)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, expected)
+                backend.assert_called_once()
+
+    def test_unsafe_review_cannot_reach_post(self):
+        for value in ("---", "<pre> Swallows other sections.", "## Another heading"):
+            backend = mock.Mock(return_value=json.dumps(dict(VALID_REVIEW, risks=[value])))
+            post = mock.Mock(return_value=("u", True))
+            code, out, err = self.run_main(
+                ["--pr", "o/r#1", "--post"], fetch=self.synthetic_fetch,
+                resolve_backend=mock.Mock(return_value="api"), run_anthropic_api=backend,
+                post_review_comment=post)
+            self.assertEqual((code, out), (5, ""), err)
+            self.assertEqual(backend.call_count, 2)
+            post.assert_not_called()
+
     def test_fetch_error_exits_3(self):
         def boom(*args):
             raise mod.FetchError("404")
@@ -628,6 +760,21 @@ class TestMain(unittest.TestCase):
             post_review_comment=mock.Mock(side_effect=mod.FetchError("403")))
         self.assertEqual(code, 3)
 
+    @mock.patch.dict(os.environ, {"CLAUDE_REVIEW_BOT_LOGIN": ""})
+    def test_user_lookup_403_stops_before_post(self):
+        get = mock.Mock(side_effect=mod.FetchError("HTTP 403 for /user: rate limit"))
+        post, patch = mock.Mock(), mock.Mock()
+        code, out, err = self.run_main(
+            ["--pr", "o/r#1", "--post"], fetch=self.synthetic_fetch,
+            resolve_backend=mock.Mock(return_value="api"),
+            generate_review=mock.Mock(return_value=VALID_REVIEW),
+            api_get_json=get, api_post_json=post, api_patch_json=patch)
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("HTTP 403 for /user", err)
+        get.assert_called_once_with("https://api.github.com/user")
+        post.assert_not_called()
+        patch.assert_not_called()
+
     def test_unmatched_path_is_not_called_binary(self):
         files = [{"filename": "weird.py", "status": "modified",
                   "additions": 1, "deletions": 0, "changes": 1, "patch": "x"}]
@@ -651,7 +798,7 @@ class TestMain(unittest.TestCase):
         self.assertIn("binary-only", err)
 
     def test_model_default_is_supported(self):
-        self.assertNotIn("claude-sonnet-4-5", open(TOOL_PATH, encoding="utf-8").read())
+        self.assertNotIn("claude-sonnet-4-5", Path(TOOL_PATH).read_text(encoding="utf-8"))
         self.assertEqual(mod.DEFAULT_API_MODEL, "claude-sonnet-5-5")
 
 
@@ -792,6 +939,20 @@ class TestHttpRobustness(unittest.TestCase):
             with self.assertRaises(mod.BackendError):
                 mod.run_anthropic_api("prompt", None, 10)
 
+    def test_socket_failure_reading_http_error_preserves_status(self):
+        for failure in (TimeoutError, ConnectionResetError):
+            for error, call, args in (
+                    (mod.FetchError, mod.api_get_json, ("https://api.github.com/x",)),
+                    (mod.BackendError, mod.run_anthropic_api, ("prompt", None, 10))):
+                exc = http_error(500)
+                exc.read = mock.Mock(side_effect=failure)
+                with self.subTest(failure=failure, call=call), \
+                     mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}), \
+                     mock.patch.object(mod, "github_token", return_value=None), \
+                     mock.patch.object(mod.urllib.request, "urlopen", side_effect=exc):
+                    with self.assertRaisesRegex(error, "HTTP 500"):
+                        call(*args)
+
     def test_max_tokens_with_complete_json_is_incomplete(self):
         payload = {"stop_reason": "max_tokens",
                    "content": [{"type": "text", "text": json.dumps(VALID_REVIEW)}]}
@@ -858,6 +1019,9 @@ class TestWorkflowFile(unittest.TestCase):
                        if line.strip().startswith("continue-on-error")]
         self.assertEqual(len(occurrences), 1)
         self.assertTrue(occurrences[0].startswith(" " * 8))
+
+    def test_workflow_declares_actions_identity(self):
+        self.assertIn('CLAUDE_REVIEW_BOT_LOGIN: "github-actions[bot]"', self.text)
 
     def test_explicit_permissions(self):
         self.assertIn("permissions:", self.text)

@@ -13,18 +13,16 @@
 #     (claude-sonnet-4-5 was retired by Anthropic on 2026-11-30); the
 #     workflow_dispatch input "model" overrides it for manual runs.
 #   * The workflow uses the default GITHUB_TOKEN with pull-requests: write.
-#     For pull requests opened from a fork GitHub issues a read-only token,
-#     so the workflow detects fork PRs (GitHub renders booleans as lowercase
-#     "true"/"false") and skips posting: the review is still generated and
-#     uploaded as an artifact. To allow posting on fork PRs, wire a
-#     write-capable token from a repository secret into GITHUB_TOKEN.
-#   * For pull_request events the checkout uses the BASE commit
-#     (github.event.pull_request.base.sha), never the PR merge commit: the
-#     CLI runs from trusted base-repository code, and the pull request diff
-#     stays external data fetched through the API. The checkout does not
-#     persist credentials either (persist-credentials: false). Consequence:
-#     the base branch must contain the claude-review/ directory (true once
-#     this branch is merged; before that, test with workflow_dispatch).
+#     The review step declares the matching login, github-actions[bot].
+#     On pull_request events from forks, this workflow always omits --post,
+#     even with a write-capable token. If an API key is available it still
+#     generates an artifact. To comment, run the CLI manually with write access.
+#   * For pull_request events, the base commit must contain claude-review/.
+#     Checkout uses github.event.pull_request.base.sha and the CLI fetches
+#     the PR diff as data through the API.
+#   * Manual dispatch requires the workflow on the default branch. Select
+#     only a trusted ref containing claude-review/ because its code runs
+#     with secrets. Before initial installation, test the CLI locally.
 #   * Event data (PR URL) is passed through environment variables, never
 #     interpolated into the shell script. The claude-review tool separates
 #     model instructions from untrusted pull request data inside the prompt.
@@ -76,6 +74,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
+          CLAUDE_REVIEW_BOT_LOGIN: "github-actions[bot]"
         run: |
           set -eu
           if [ -z "${PR_URL:-}" ]; then
