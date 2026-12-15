@@ -544,12 +544,19 @@ printf '# Changelog\n\n## Unreleased\n- Draft\n\n  ## [1.0]\nREAL NOTES\n' > "$f
 check_refusal "do not promote ambiguous list heading" 'list'
 check_refusal "do not replace ambiguous list heading" 'list' --version 1.0
 
-for tag in pre iframe div details textarea PRE script style; do
+for tag in pre iframe div details textarea PRE script style code section; do
   printf '# Changelog\n\n## 1.0\n\n<%s>\n## Unreleased\n</%s>\n\nREAL NOTES\n\n## 0.9\nOld\n' "$tag" "$tag" > "$file"
   check_refusal "ignore apparent target inside <$tag>" 'HTML block at line 5'
 done
-printf '# Changelog\n\n## Unreleased\nDraft\n\n<pre>\n~~~\n</pre>\n\n## 1.0\nREAL NOTES\n\n<pre>\n~~~\n</pre>\n\n## 0.9\nOld\n' > "$file"
-check_refusal "never pair fence markers across HTML blocks" 'HTML block at line 6'
+for tag in pre code section; do
+  block="$(printf '<%s>\n~~~\n</%s>' "$tag" "$tag")"
+  printf '# Changelog\n\n## Unreleased\nDraft\n\n%s\n\n## 1.0\nREAL NOTES\n\n%s\n\n## 0.9\nOld\n' "$block" "$block" > "$file"
+  check_refusal "never pair fence markers across <$tag> blocks" 'HTML block at line 6'
+done
+
+printf '# Changelog\n\n## Unreleased\nDraft\n\n## 1.0\n\n<release-notes title="A > B">\n~~~\n</release-notes>\n\nREAL NOTES\n' > "$file"
+check_history "copy untouched history containing a standalone tag" '## 1\.0$'
+check_refusal "do not replace across a standalone tag with attributes" 'HTML block' --version 1.0
 
 printf '# Changelog\n\n## Unreleased\nDraft\n\n  ## [1.0]\n\n  ~~~md\n  hello\n  ~~~\n\nREAL NOTES\n\n## 0.9\nOld\n' > "$file"
 tail -n 10 "$file" | sed '1s/^  ##/##/' > "$R/history"
@@ -562,6 +569,19 @@ check "dedented heading and code survive rerun" "$([ "$RC" -eq 0 ] && cmp -s "$f
 if [ -n "$REAL_CHANGELOGS" ]; then
   cp "$REAL_CHANGELOGS/parcel.md" "$file" || exit 1
   check_history "Parcel 2.9.0 keeps 2.8.3 and older releases" '# \[2\.8\.3\]' --version 2.9.0
+  for tag in code section; do
+    # Put apparent fences on either side of the real H1 release.
+    awk -v tag="$tag" '
+      /^# \[2\.8\.3\]|^## \[2\.8\.2\]/ {
+        print "<" tag ">\n~~~\n</" tag ">\n"
+        blocks++
+      }
+      /pull\/8719/ { found = 1 }
+      { print }
+      END { if (blocks != 2 || !found) exit 1 }
+    ' "$REAL_CHANGELOGS/parcel.md" > "$file" || exit 1
+    check_refusal "Parcel: preserve 2.8.3 and PR 8719 between <$tag> blocks" 'HTML block' --version 2.9.0
+  done
   cp "$REAL_CHANGELOGS/sentry.md" "$file" || exit 1
   check_history "Sentry: refresh Unreleased above examples" '## 11\.27\.0$'
   cp "$REAL_CHANGELOGS/prisma.md" "$file" || exit 1
@@ -685,6 +705,17 @@ check "generate triple-backtick inline code" "$([ "$RC" -eq 0 ] && grep -Fq -- '
 cp "$file" "$R/first"
 run_cl "$R"
 check "regenerate triple-backtick inline code" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+
+for desc in '~~~foo~~~ now works' '~~~ fences'; do
+  R="$(new_repo "tilde-$desc")"
+  commit "$R" "fix: $desc"
+  file="$R/CHANGELOG.md"
+  run_cl "$R"
+  check "escape leading tilde in $desc" "$([ "$RC" -eq 0 ] && grep -Fq -- "- \\$desc" "$file"; echo $?)"
+  cp "$file" "$R/first"
+  run_cl "$R"
+  check "regenerate $desc" "$([ "$RC" -eq 0 ] && cmp -s "$file" "$R/first"; echo $?)"
+done
 
 # --------------------------------------------------------------------------
 # 18. Signature diagnostics must never become part of a hash

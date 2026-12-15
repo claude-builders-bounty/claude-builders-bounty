@@ -62,11 +62,16 @@ untouched.** Use `--stdout` to get the draft for a manual update. The
 line parser skips examples inside top-level backtick and tilde fences.
 It treats inline code such as ```` ```foo``` ```` in a bullet as text.
 
-List fences and HTML blocks starting with `pre`, `iframe`, `div`, `details`,
-`textarea`, `script` or `style` can hide release boundaries. The script can
-insert or refresh a version above them when it can copy the remaining
-history intact. It stops if it encounters one before the insertion point,
-inside the section being replaced, or before another possible match.
+List fences and standalone HTML opening tags such as `<code>` or `<section>`
+can hide release boundaries. For `pre`, `iframe`, `div`, `details`, `textarea`,
+`script` and `style`, even a line starting with an opening or closing tag
+triggers this check. A one-line `<div align="center">My project</div>` in
+the introduction can therefore stop a merge.
+
+The script can insert or refresh a version above these blocks when it can
+copy the remaining history intact. It stops if it encounters one before
+the insertion point, inside the section being replaced, or before another
+possible match.
 A separate paragraph at the left margin after a blank line ends a list.
 
 This is a partial Markdown parser. Even valid documents can trigger a
@@ -152,7 +157,8 @@ the start of a line from a real one. Review the draft before publishing.
   (NUL-delimited git stream; breaking-footer detection is pure bash, no
   grep/pipe).
 - **Angle brackets in subjects and scopes** are backslash escaped.
-  Review other Markdown markup before publishing.
+  If a description would open a tilde fence in a generated bullet, the
+  script escapes the first tilde. Review other markup before publishing.
 
 ## Tests
 

@@ -146,6 +146,7 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 prefix_re='^[A-Za-z][A-Za-z0-9_.-]*(\([^)]*\))?:[[:space:]]+(.+)$'
 subject_re='^([A-Za-z][A-Za-z0-9_.-]*)(\(([^)]*)\))?(!)?:[[:space:]]*(.+)$'
 breaking_re='^BREAKING[ -]CHANGE:'
+tilde_fence_re='^[[:blank:]]*(([-+*]|[0-9]+[.)])[[:blank:]]+)*~~~'
 
 # Neutralize HTML tags/comments so subjects cannot break Markdown rendering.
 sanitize() {
@@ -260,6 +261,9 @@ while IFS= read -r -d '' hash \
   entry="- "
   if [ -n "$scope" ]; then
     entry+="**$(sanitize "$scope"):** "
+  elif [[ "$safe_desc" =~ $tilde_fence_re ]]; then
+    # Escape only the first tilde of a fence at the start of list content.
+    safe_desc="${safe_desc/\~/\\~}"
   fi
   entry+="${safe_desc} (\`${hash}\`)"
 
@@ -404,7 +408,10 @@ merge_changelog() {
         next
       }
       # HTML blocks can hide both headings and apparent fence markers.
-      if (tolower(content) ~ /^[ \t]*<\/?(pre|iframe|div|details|textarea|script|style)([ \t>]|\/>|$)/) {
+      # Also catch standalone opening tags, allowing > in quoted attributes.
+      html = tolower(content)
+      if (html ~ /^[ \t]*<\/?(pre|iframe|div|details|textarea|script|style)([ \t>]|\/>|$)/ ||
+          html ~ /^[ \t]*<[a-z][a-z0-9-]*([ \t]([^<>"\047]|"[^"]*"|\047[^\047]*\047)*)?\/?>[ \t]*$/) {
         protect_tail("HTML block")
         next
       }
