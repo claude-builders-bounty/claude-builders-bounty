@@ -104,6 +104,7 @@ CONTROL_WORDS = {
     "catch", "try", "foreach", "default",
 }
 PS_SHELLS = {"powershell", "pwsh"}
+PS_ASSIGNMENT = re.compile(r"[ \t]*=(?!=)")
 
 # Executables whose arguments are treated as SQL.
 DB_CLIENTS = {
@@ -191,7 +192,7 @@ def _read_double_quote(text, i, ps=False, heredoc=False):
             j += 2
             continue
         if c == "$" and text[j + 1:j + 2] == "(":
-            k = _find_paren_close(text, j + 1)
+            k = _find_paren_close(text, j + 1, ps=ps)
             subs.append(text[j + 2:k])
             j = k + 1
             continue
@@ -205,7 +206,7 @@ def _read_double_quote(text, i, ps=False, heredoc=False):
     return "".join(parts), subs, n
 
 
-def _find_paren_close(text, start):
+def _find_paren_close(text, start, ps=False):
     """Index of the ')' matching the '(' at `start`, quote-aware.
     Returns len(text) when unbalanced."""
     depth = 0
@@ -217,9 +218,9 @@ def _find_paren_close(text, start):
             _, i = _read_single_quote(text, i)
             continue
         if c == '"':
-            _, _, i = _read_double_quote(text, i)
+            _, _, i = _read_double_quote(text, i, ps=ps)
             continue
-        if c == "\\":
+        if c == ("`" if ps else "\\"):
             i += 2
             continue
         if c == "(":
@@ -240,8 +241,12 @@ def _scan_word(text, i, ps=False):
     n = len(text)
     while i < n:
         c = text[i]
-        if c in " \t\r\n" or (not ps and c in ";|&"):
+        if c in " \t\r\n" or (not ps and c in ";|&<>()"):
             break
+        if text.startswith("$'", i):
+            # A simple ANSI-C quoted delimiter has no literal dollar prefix.
+            i += 1
+            c = "'"
         if c == "'":
             content, i = _read_single_quote(text, i)
             parts.append(content)
@@ -267,15 +272,30 @@ def _scan_word(text, i, ps=False):
 # --------------------------------------------------------------------------
 
 class Heredoc(Word):
-    """Literal stdin attached to its command, separate from argv."""
+    """Input redirection attached to its command, separate from argv."""
+
+    def __init__(self, text, quoted=False, subs=None, fd="0"):
+        super().__init__(text, quoted, subs)
+        self.fd = fd
 
     def read_body(self, text, i, delimiter, strip_tabs):
         lines = []
+        continued = []
         while i < len(text):
             end = text.find("\n", i)
             end = len(text) if end < 0 else end + 1
             line = text[i:end]
             i = end
+            # Bash joins unquoted backslash-newlines before comparing
+            # the logical line with the terminator.
+            if not self.quoted and line.endswith("\\\n"):
+                body = line[:-1]
+                if (len(body) - len(body.rstrip("\\"))) % 2:
+                    continued.append(body[:-1])
+                    continue
+            if continued:
+                line = "".join(continued) + line
+                continued.clear()
             if strip_tabs:
                 line = line.lstrip("\t")
             if line.rstrip("\r\n") == delimiter:
@@ -299,6 +319,7 @@ def tokenize_bash(text):
       * line continuations (backslash-newline) join the lines.
     """
     pending_docs = []
+    arithmetic_depth = 0
     tokens = []
     i = 0
     n = len(text)
@@ -390,6 +411,16 @@ def tokenize_bash(text):
                 i += 1
             word_start = True
             continue
+        # Keep scanning arithmetic for substitutions. A left shift in
+        # (( ... )) does not introduce a heredoc.
+        if c == "(" and (arithmetic_depth or text.startswith("((", i)):
+            arithmetic_depth += 1
+        elif c == ")" and arithmetic_depth:
+            arithmetic_depth -= 1
+        if arithmetic_depth and text.startswith("<<", i):
+            parts.append("<<")
+            i += 2
+            continue
         if c in "(){}" and (c in "()" or word_start):
             flush()
             tokens.append((OP, c))
@@ -397,10 +428,16 @@ def tokenize_bash(text):
             word_start = True
             continue
         if c == "<":
+            # Only adjacent unquoted digits name a descriptor. In
+            # `psql 3 <<A` the 3 is an ordinary positional argument.
+            fd = "0"
+            if not quoted and not subs and re.fullmatch(r"[0-9]+", "".join(parts)):
+                fd = "".join(parts).lstrip("0") or "0"
+                parts.clear()
             flush()
             if text[i + 1:i + 2] == "<":
                 if text[i + 2:i + 3] == "<":
-                    tokens.append((OP, "<<<"))
+                    tokens.append((OP, "<<<", fd))
                     i += 3
                     word_start = True
                     continue
@@ -411,11 +448,11 @@ def tokenize_bash(text):
                 while i < n and text[i] in " \t":
                     i += 1
                 delimiter, i, literal = _scan_word(text, i)
-                doc = Heredoc("", quoted=literal)
+                doc = Heredoc("", quoted=literal, fd=fd)
                 tokens.append(doc)
                 pending_docs.append((doc, delimiter, strip_tabs))
                 continue
-            tokens.append((OP, c))
+            tokens.append((OP, c, fd))
             i += 1
             word_start = True
             continue
@@ -532,8 +569,13 @@ def tokenize_powershell(text):
         if c == "$":
             j = i + 1
             if j < n and text[j] == "(":
-                k = _find_paren_close(text, j + 1)
-                subs.append(text[j + 2:k])
+                # A standalone subexpression occupies an argument slot,
+                # just like (...) and @(...). Parse embedded ones in place.
+                if word_start and not parts:
+                    i = j
+                    continue
+                k = _find_paren_close(text, j, ps=True)
+                subs.append(text[j + 1:k])
                 i = k + 1
                 word_start = False
                 continue
@@ -545,6 +587,14 @@ def tokenize_powershell(text):
             else:
                 while j < n and (text[j].isalnum() or text[j] == "_" or text[j] == ":"):
                     j += 1
+            # A leading variable assignment leaves its RHS in command
+            # position, including when there are no spaces around '='.
+            if (word_start and not parts and (not tokens or tokens[-1] in (
+                    (NL,), (OP, ";"), (OP, "("), (OP, "{")))):
+                assignment = PS_ASSIGNMENT.match(text, j)
+                if assignment:
+                    i = assignment.end()
+                    continue
             parts.append(text[i:j])
             i = j
             word_start = False
@@ -592,6 +642,8 @@ PS_BLOCK_INVOKERS = {"where-object", "foreach-object", "where", "foreach",
 PS_BLOCK_PARAMS = {"-begin", "-process", "-end", "-parallel", "-filterscript",
                    "-scriptblock", "-property", "-proc"}
 PS_BLOCK_SWITCHES = {"-verbose", "-debug", "-nonewscope", "-asjob", "-usessl"}
+PS_COMMON_VALUES = {"-erroraction", "-ea", "-warningaction", "-wa", "-informationaction",
+                    "-ia", "-outvariable", "-ov", "-errorvariable", "-ev"}
 PS_FLOW_BLOCKS = {"if", "elseif", "else", "for", "foreach", "while", "do", "try",
                   "catch", "finally", "trap", "switch", "begin", "process", "end"}
 
@@ -651,62 +703,83 @@ def _ps_runs_block(tokens, i, words):
         return True
     # Common switches take no argument. Skip them to find the parameter
     # binding the block, without treating e.g. -InputObject as an invoker.
-    for word in reversed(words):
-        name = word.text.lower()
-        if name.split(":", 1)[0] in PS_BLOCK_SWITCHES:
-            continue
-        return name in PS_BLOCK_PARAMS or name == command or name.endswith("=" + command)
+    j = len(words) - 1
+    while j >= 0:
+        name = words[j].text.lower()
+        if j and words[j - 1].text.lower() in PS_COMMON_VALUES:
+            j -= 2
+        elif (name.split(":", 1)[0] in PS_BLOCK_SWITCHES
+              or (":" in name and name.split(":", 1)[0] in PS_COMMON_VALUES)):
+            j -= 1
+        else:
+            return name in PS_BLOCK_PARAMS or name == command or name.endswith("=" + command)
     return False
 
 
 def _ps_literal_args(tokens, start):
-    """Recognize only quoted values separated by commas. Leave expressions
-    and pipelines for the normal nested command scanner."""
+    """Flatten simple nested lists, retaining variable positions. Fall back
+    to scanning executable expressions if any element is not simple data."""
     args = []
+    depth = 1
+    expect_value = True
     i = start + 1
-    while i < len(tokens) and tokens[i] == (NL,):
-        i += 1
+    if (i + 2 < len(tokens) and isinstance(tokens[i], Word)
+            and not tokens[i].quoted and tokens[i].text.lower() == "write-output"
+            and isinstance(tokens[i + 1], Word) and tokens[i + 1].quoted
+            and tokens[i + 2] == (OP, ")")):
+        return [tokens[i + 1]], i + 2
     while i < len(tokens):
         token = tokens[i]
-        if not isinstance(token, Word) or not token.quoted:
+        if token in ((OP, ","), (OP, ";"), (NL,)):
+            expect_value = True
+        elif token == (OP, ")"):
+            depth -= 1
+            if not depth:
+                return args, i
+            expect_value = False
+        elif expect_value and token == (OP, "("):
+            depth += 1
+        elif (expect_value and isinstance(token, Word)
+              and (token.quoted or token.text.startswith("$"))):
+            args.append(token)
+            expect_value = False
+        else:
             break
-        args.append(token)
         i += 1
-        while i < len(tokens) and tokens[i] == (NL,):
-            i += 1
-        if i < len(tokens) and tokens[i] == (OP, ")"):
-            return args, i
-        if i == len(tokens) or tokens[i] != (OP, ","):
-            break
-        i += 1
-        while i < len(tokens) and tokens[i] == (NL,):
-            i += 1
     return [], start
 
 
 def _literal_sql_pipe(words, tokens, start):
-    """Recognize simple literal producers feeding a client reading stdin.
-    Limit the consumer to a bare client with at most a database name.
-    In particular, psql -c and sqlite3 db QUERY can ignore piped input.
+    """Recognize simple literal producers feeding supported SQL clients.
+    Query options and overriding redirections are handled on the consumer.
     """
+    if start < len(tokens) and isinstance(tokens[start], Word) and tokens[start].text == "env":
+        start += 1
     if start >= len(tokens) or not isinstance(tokens[start], Word):
         return []
-    if base_name(tokens[start].text) not in {"psql", "mysql", "mariadb", "sqlite3", "duckdb"}:
+    client = base_name(tokens[start].text)
+    if client not in {"psql", "mysql", "mariadb", "sqlite3", "duckdb"}:
         return []
-    i = start + 1
-    if i < len(tokens) and isinstance(tokens[i], Word):
-        if tokens[i].text.startswith("-") or isinstance(tokens[i], Heredoc):
+    if client in {"sqlite3", "duckdb"}:
+        # Only a bare client or a single database name, never db QUERY.
+        i = start + 1
+        if i < len(tokens) and isinstance(tokens[i], Word):
+            if tokens[i].text.startswith("-"):
+                return []
+            i += 1
+        if i < len(tokens) and isinstance(tokens[i], Word):
             return []
-        i += 1
-    if i < len(tokens) and (isinstance(tokens[i], Word) or tokens[i] in ((OP, "<"), (OP, "<<<"))):
+    if not words or any(word.subs for word in words):
+        return []
+    if len(words) == 2 and words[0].text == "cat" and isinstance(words[1], Heredoc):
+        return [Heredoc(words[1].text, quoted=True)] if words[1].fd == "0" else []
+    if any(isinstance(word, Heredoc) for word in words):
         return []
     args = [word.text for word in words]
-    if any(word.subs for word in words):
-        return []
-    if len(args) == 2 and args[0] == "echo" and not args[1].startswith("-"):
-        return [Heredoc(args[1] + "\n", quoted=True)]
-    if len(args) == 2 and args[0] == "printf" and not re.search(r"[%\\]", args[1]):
-        return [Heredoc(args[1], quoted=True)]
+    if args[0] == "echo" and len(args) > 1 and not args[1].startswith("-"):
+        return [Heredoc(" ".join(args[1:]) + "\n", quoted=True)]
+    if len(args) == 2 and args[0] == "printf" and not re.search(r"%|\\(?!n)", args[1]):
+        return [Heredoc(args[1].replace(r"\n", "\n"), quoted=True)]
     if len(args) == 3 and args[0] == "printf" and args[1] in ("%s", r"%s\n"):
         return [Heredoc(args[2], quoted=True)]
     return []
@@ -722,6 +795,7 @@ def split_segments(tokens, split_braces=False):
     words = []
     in_switch = False
     skip_depth = 0
+    stdout_redirected = False
     literal_end = -1
     for i, token in enumerate(tokens):
         if i <= literal_end:
@@ -733,12 +807,21 @@ def split_segments(tokens, split_braces=False):
                 skip_depth -= 1
             continue
         if isinstance(token, Word):
+            if (not split_braces and i and isinstance(tokens[i - 1], tuple)
+                    and tokens[i - 1][:2] in ((OP, "<"), (OP, "<<<"))):
+                # A file replaces earlier stdin without reading the file.
+                # A here-string supplies its word directly.
+                _, op, fd = tokens[i - 1]
+                token = Heredoc(token.text if op == "<<<" else "", token.quoted, token.subs, fd)
             words.append(token)
+        elif not split_braces and token in ((OP, ">"), (OP, ">>")):
+            stdout_redirected = True
         elif split_braces and token in ((OP, "{"), (OP, "(")):
             brace = token == (OP, "{")
             if not brace:
-                args, literal_end = _ps_literal_args(tokens, i)
+                args, end = _ps_literal_args(tokens, i)
                 if args:
+                    literal_end = end
                     if words and words[-1].text == "@" and not words[-1].quoted:
                         words.pop()
                     # A standalone literal list is data. In an argument
@@ -752,6 +835,10 @@ def split_segments(tokens, split_braces=False):
             if brace and not (in_switch or i in invoked or _ps_runs_block(tokens, i, words)):
                 skip_depth = 1
                 continue
+            if not brace and words:
+                # The expression still supplies an argument even when its
+                # value is unknown. Do not let -o consume the next flag.
+                words.append(Word(""))
             parents.append((words, in_switch))
             in_switch = brace and _ps_command(words) == "switch"
             words = []
@@ -767,10 +854,14 @@ def split_segments(tokens, split_braces=False):
                     and i and tokens[i - 1] != (OP, "}")):
                 continue
             segments.append(words)
-            if not split_braces and token == (OP, "|"):
-                words = _literal_sql_pipe(words, tokens, i + 1)
+            if not split_braces and token == (OP, "|") and not stdout_redirected:
+                literal_end = i
+                while literal_end + 1 < len(tokens) and tokens[literal_end + 1] == (NL,):
+                    literal_end += 1
+                words = _literal_sql_pipe(words, tokens, literal_end + 1)
             else:
                 words = []
+            stdout_redirected = False
     segments.append(words)
     segments.extend(parent for parent, _ in parents)
     return [segment for segment in segments if segment]
@@ -803,14 +894,14 @@ def resolve_executable(words):
                     flag = words[i].text
                     if flag in SUDO_VALUE_FLAGS or flag in SUDO_LONG_VALUES:
                         i += 2
-                    elif flag.startswith("-") and ("=" in flag or flag.startswith("--")):
+                    elif flag.startswith("-"):
                         i += 1
                     else:
                         break
             elif low == "env":
                 while i < n and (ASSIGN_RE.match(words[i].text)
                                  or words[i].text.startswith("-")):
-                    i += 2 if words[i].text in ("-u", "--unset") else 1
+                    i += 2 if words[i].text in ("-u", "--unset", "-C", "--chdir") else 1
             continue
         if ASSIGN_RE.match(text):
             i += 1
@@ -928,6 +1019,10 @@ def git_force_push(words, exe_index):
 DROP_TABLE_RE = re.compile(r"\bdrop\s+(?:temporary\s+|temp\s+)?table\b", re.IGNORECASE)
 # Only at a statement boundary, never a SELECT alias, column or function.
 TRUNCATE_RE = re.compile(r"(?:^|;)\s*truncate\s+(?=[^\s(;])", re.IGNORECASE)
+# T-SQL can omit the previous statement's semicolon, but TABLE
+# is mandatory here. A column named truncate is insufficient.
+TSQL_TRUNCATE_RE = re.compile(r"(?<![\w$@.])truncate\s+table\s+(?=[^\s(;])", re.IGNORECASE)
+PSQL_META_RE = re.compile(r"\\(g|gx|gexec|gset|echo|qecho|set|timing|connect|c|pset)\b")
 DELETE_SCOPE_RE = re.compile(
     r"[()]|(?<![\w$])(?:(delete\s+from)|where|returning)(?![\w$])", re.IGNORECASE)
 
@@ -994,6 +1089,27 @@ def _sql_clean(text, exe_name):
                     out.append(" '' ")
                     i = end + len(tag)
                     continue
+        if dollar_quote and c == "\\":
+            meta = PSQL_META_RE.match(text, i)
+            if meta:
+                # A send command ends the query. A display/setting
+                # command leaves any pending SQL buffer intact.
+                out.append(";" if meta[1].startswith("g") else " ")
+                i = meta.end()
+                while i < n and text[i] not in "\n\\":
+                    i += 1
+                if text.startswith("\\\\", i):
+                    i += 2
+                continue
+        if hash_comment and text.startswith("/*!", i):
+            # MySQL executes these comments when the version gate is
+            # satisfied. Assume it can be, and retain surrounding clauses.
+            end = text.find("*/", i + 3)
+            if end != -1:
+                body = re.sub(r"^\d{5,6}\b", "", text[i + 3:end])
+                out.extend((" ", _sql_clean(body, exe_name), " "))
+                i = end + 2
+                continue
         if text.startswith("/*", i):
             # PostgreSQL supports nested block comments.
             level = 1
@@ -1059,7 +1175,8 @@ def _sql_reasons_in_text(text, exe_name=None):
     reasons = []
     if DROP_TABLE_RE.search(text):
         reasons.append("sql_drop_table")
-    if TRUNCATE_RE.search(text):
+    if TRUNCATE_RE.search(text) or (
+            exe_name in ("sqlcmd", "osql", "invoke-sqlcmd") and TSQL_TRUNCATE_RE.search(text)):
         reasons.append("sql_truncate")
     if any(_unfiltered_delete(stmt) for stmt in text.split(";")):
         reasons.append("sql_delete_without_where")
@@ -1069,7 +1186,7 @@ def _sql_reasons_in_text(text, exe_name=None):
 # Query options and common options taking a non-SQL value. In particular,
 # psql -n takes no value and mysql -p has an optional attached password.
 PSQL_QUERIES = {"-c", "--command"}
-PSQL_VALUES = {"-d", "-h", "-p", "-U", "-P", "-v", "-f", "-F", "-o", "-L", "-R", "-T",
+PSQL_VALUES = {"-d", "-h", "-p", "-U", "-P", "-v", "-f", "--file", "-F", "-o", "-L", "-R", "-T",
                "--host", "--port", "--username", "--dbname"}
 MYSQL_QUERIES = {"-e", "--execute"}
 MYSQL_VALUES = {"-D", "-h", "-P", "-u", "-S", "--host", "--port", "--user",
@@ -1079,7 +1196,7 @@ OTHER_VALUES = {"-d", "-D", "-h", "-p", "-P", "-U", "-u", "-n",
                 "--host", "--port", "--user", "--database", "--dbname"}
 
 
-def _sql_payload_words(words, exe_name):
+def _sql_payload_words(words, exe_name, stdin=None):
     """Yield query arguments separately from positional SQL (e.g. stdin).
     The first option taking a value ends a short-option cluster."""
     clustered = exe_name in POSTGRES_FAMILY or exe_name in MYSQL_FAMILY
@@ -1091,16 +1208,24 @@ def _sql_payload_words(words, exe_name):
         queries, values = OTHER_QUERIES, OTHER_VALUES
     args = iter(word.text for word in words)
     operands = []
+    # psql reads stdin by default, or explicitly via -f - even when
+    # another -c / -f was supplied. Parse flags once, including clusters.
+    explicit_input = stdin_requested = False
     for arg in args:
+        if clustered and arg in ("--help", "--version", "-V", "-?"):
+            return
         if ((exe_name == "invoke-sqlcmd" and arg.lower() == "-query")
                 or (exe_name in ("sqlcmd", "osql") and arg in ("-Q", "-q"))):
             yield next(args, "")
         elif arg.startswith("--"):
             opt, sep, value = arg.partition("=")
             if opt in values:
-                if not sep:
-                    next(args, None)
+                value = value if sep else next(args, "")
+                if opt == "--file":
+                    explicit_input = True
+                    stdin_requested |= value in ("-", "/dev/stdin", "/dev/fd/0")
             elif opt in queries:
+                explicit_input = True
                 yield value if sep else next(args, "")
             elif sep and opt != "--password":
                 yield value
@@ -1109,25 +1234,30 @@ def _sql_payload_words(words, exe_name):
             flags = arg[1:] if clustered else arg[1:2]
             for i, flag in enumerate(flags, 2):
                 if "-" + flag in queries:
+                    explicit_input = True
                     yield arg[i:] or next(args, "")
                     break
                 if "-" + flag in values:
-                    if i == len(arg):
-                        next(args, None)
+                    value = arg[i:] or next(args, "")
+                    if flag == "f":
+                        explicit_input = True
+                        stdin_requested |= value in ("-", "/dev/stdin", "/dev/fd/0")
                     break
                 if flag == "p" and exe_name in MYSQL_FAMILY:
                     break
         else:
             operands.append(arg)
+    if stdin is not None and (not clustered or not explicit_input or stdin_requested):
+        yield stdin.text
     yield from operands
     # psql positional arguments are database and user, not one SQL string.
     if len(operands) > 1 and exe_name not in POSTGRES_FAMILY:
         yield " ".join(operands)
 
 
-def sql_reasons(words, exe_name):
+def sql_reasons(words, exe_name, stdin=None):
     found = set()
-    for text in _sql_payload_words(words, exe_name):
+    for text in _sql_payload_words(words, exe_name, stdin):
         found.update(_sql_reasons_in_text(text, exe_name))
     return sorted(found)
 
@@ -1165,15 +1295,40 @@ def ps_recurse_and_force(flag_words):
     return recurse and force
 
 
-def shell_c_operand(words, powershell=False):
-    """For `sh -c "..."` / `pwsh -Command "..."`: return the operand words
-    that must be analysed recursively."""
-    for index, word in enumerate(words):
-        # Bash -C (noclobber) and -c (command) are distinct options.
-        text = word.text.lower() if powershell else word.text
-        if text == "-command" or (text.startswith("-") and not text.startswith("--")
-                                  and "c" in text[1:]):
-            return words[index + 1:] if powershell else words[index + 1:index + 2]
+def shell_c_operand(words, powershell=False, stdin=None):
+    """Scan interpreter options, stopping at the first script or filename."""
+    if powershell:
+        for index, word in enumerate(words):
+            text = word.text.lower()
+            if text == "-command" or (text.startswith("-") and not text.startswith("--")
+                                      and "c" in text[1:]):
+                return words[index + 1:]
+        return []
+
+    command = read_stdin = False
+    i = 0
+    while i < len(words):
+        opt = words[i].text
+        if opt in ("-", "--"):
+            i += 1
+            break
+        if not opt.startswith(("-", "+")):
+            break
+        i += 1
+        if opt.startswith("--"):
+            if opt in ("--rcfile", "--init-file"):
+                i += 1
+            continue
+        if opt.startswith("-"):
+            command |= "c" in opt
+            read_stdin |= "s" in opt
+        if opt.endswith(("o", "O")):
+            i += 1
+    if command:
+        # Arguments following the script are $0, $1 ... and remain data.
+        return words[i:i + 1]
+    if stdin is not None and (read_stdin or i == len(words)):
+        return [stdin]
     return []
 
 
@@ -1193,11 +1348,17 @@ def analyze_words(words, dialect, depth=0):
                     if reason not in reasons:
                         reasons.append(reason)
 
-    # Expansions in every redirection execute, but only the last heredoc
-    # supplies stdin. Never let a flag consume it as its option value.
-    docs = [word for word in words if isinstance(word, Heredoc)]
-    if docs:
-        words = [word for word in words if not isinstance(word, Heredoc)]
+    # All substitutions above run, even in an overridden redirection.
+    # Only the last redirection on descriptor zero supplies stdin.
+    stdin = None
+    argv = []
+    for word in words:
+        if isinstance(word, Heredoc):
+            if word.fd == "0":
+                stdin = word
+        else:
+            argv.append(word)
+    words = argv
     exe_index, exe = resolve_executable(words)
     if exe is None:
         return reasons
@@ -1233,10 +1394,9 @@ def analyze_words(words, dialect, depth=0):
             if git_force_push(words, exe_index):
                 reasons.append("git_force_push")
         elif exe_name in BASH_SHELLS:
-            # After the single -c script come $0 and positional data.
-            scripts = shell_c_operand(rest)
-            if docs and not scripts and (not rest or rest[0].text == "-s"):
-                scripts = docs[-1:]
+            if exe_name == "busybox" and rest and rest[0].text in BASH_SHELLS:
+                rest = rest[1:]
+            scripts = shell_c_operand(rest, stdin=stdin)
             for word in scripts:
                 for token_list in split_segments(tokenize(word.text, dialect)):
                     for reason in analyze_words(token_list, dialect, depth + 1):
@@ -1255,9 +1415,7 @@ def analyze_words(words, dialect, depth=0):
                         reasons.append(reason)
 
     if exe_name in DB_CLIENTS:
-        reasons.extend(sql_reasons(rest, exe_name))
-        if docs:
-            reasons.extend(_sql_reasons_in_text(docs[-1].text, exe_name))
+        reasons.extend(sql_reasons(rest, exe_name, stdin))
     elif exe_name in BARE_SQL_EXES or exe_name == "truncate":
         # Flag-like arguments belong to the coreutils utility. Preserve
         # quoted SQL names, especially DELETE FROM "where".
@@ -1284,7 +1442,7 @@ def analyze_words(words, dialect, depth=0):
             # inner command and is analysed by resolve_executable below
             inner.append(word)
         if seen_exec and inner:
-            for reason in analyze_words(inner + docs[-1:], dialect, depth + 1):
+            for reason in analyze_words(inner + ([stdin] if stdin else []), dialect, depth + 1):
                 if reason not in reasons:
                     reasons.append(reason)
 

@@ -1109,6 +1109,204 @@ class TestClientAndShellRegressions(unittest.TestCase):
                         self.assertEqual(proc.stderr, "")
                         self.assertFalse(log.exists())
 
+    def test_shell_script_after_interpreter_options(self):
+        self.check_commands([
+            "sh -c -- 'rm -rf demo'",
+            "bash -c -- 'git push --force'",
+            "bash -c -e 'rm -rf demo'",
+            "bash -ec -- 'rm -rf demo'",
+            "sh -c -- 'psql -c \"DROP TABLE demo\"'",
+            "bash -c -- 'rm -rf demo' _ 'echo hi'",
+            "bash -c -u 'git push --force'",
+            "bash -c -- 'DELETE FROM demo'",
+            "busybox sh -c 'git push --force'",
+            "bash -c -o pipefail -- 'git push --force'",
+            "bash -eu <<'OUT'\nrm -rf demo\nOUT",
+            "bash -s -e <<'EOF'\nrm -rf demo\nEOF",
+        ], 2)
+        self.check_commands([
+            "sh -c -- 'echo ok' _ 'rm -rf demo'",
+            "bash -c -e 'echo ok' _ 'git push --force'",
+            "bash -c -- 'echo \"rm -rf demo\"'",
+            "busybox sh -c 'echo ok' _ 'git push --force'",
+            "bash -eu script.sh -c 'rm -rf demo'",
+            "bash -eu script.sh <<'OUT'\nrm -rf demo\nOUT",
+            "bash -c -- 'echo ok' <<'OUT'\nrm -rf demo\nOUT",
+        ], 0)
+
+    def test_client_statement_boundaries(self):
+        self.check_commands([
+            "psql <<'A'\n\\set ON_ERROR_STOP on\nTRUNCATE demo;\nA",
+            "psql <<'SQL'\n\\echo starting\nTRUNCATE TABLE logs;\nSQL",
+            "psql <<'SQL'\nSELECT 1 \\g\nTRUNCATE logs;\nSQL",
+            "psql <<'SQL'\n\\timing on\nTRUNCATE TABLE logs;\nSQL",
+            "psql <<'SQL'\n\\connect app\nTRUNCATE TABLE logs;\nSQL",
+            "sqlcmd -Q 'SET NOCOUNT ON\nTRUNCATE TABLE dbo.demo'",
+            "sqlcmd -Q 'SELECT 1\nTRUNCATE TABLE dbo.demo'",
+            "sqlcmd -Q 'BEGIN TRANSACTION\nTRUNCATE TABLE dbo.demo\nCOMMIT'",
+            "Invoke-Sqlcmd -Query 'SELECT 1 TRUNCATE TABLE dbo.demo'",
+            "psql <<'SQL'\nSELECT '\\echo'; DROP TABLE demo;\nSQL",
+        ], 2)
+        self.check_commands([
+            "psql <<'SQL'\n\\echo DROP TABLE demo\nSELECT 1;\nSQL",
+            "psql <<'SQL'\n\\echo DELETE FROM demo\nSELECT truncate FROM demo;\nSQL",
+            "psql <<'SQL'\nSELECT 1 AS\n\\echo status\ntruncate FROM demo;\nSQL",
+            "psql <<'SQL'\nSELECT 1 AS truncate \\g\nSELECT 1;\nSQL",
+            "sqlcmd -Q 'SELECT 1 AS truncate FROM demo'",
+            "sqlcmd -Q 'SELECT\ntruncate FROM demo'",
+            "sqlcmd -Q 'SELECT [TRUNCATE TABLE dbo.demo]'",
+        ], 0)
+
+    def test_stdin_descriptor_and_overrides(self):
+        for query in ("TRUNCATE demo;", "DELETE FROM demo;", "DROP TABLE demo;"):
+            self.check_commands([
+                f"psql <<'A' 3<<'B'\n{query}\nA\nSELECT 1;\nB",
+                f"psql 3<<'A' 0<<'B'\nSELECT 1;\nA\n{query}\nB",
+            ], 2)
+            self.check_commands([
+                f"psql <<'A' 3<<'B'\nSELECT 1;\nA\n{query}\nB",
+                f"psql 3<<'A'\n{query}\nA",
+                f"psql -c 'SELECT 1' <<'SQL'\n{query}\nSQL",
+            ], 0)
+        self.check_commands([
+            "bash <<'A' 3<<'B'\nrm -rf demo\nA\necho ok\nB",
+            "psql 3<<B\n$(git push --force)\nB",
+            "psql </dev/null <<A\nTRUNCATE demo;\nA",
+            "psql -c 'SELECT 1' -f - <<A\nTRUNCATE demo;\nA",
+            "psql -c 'SELECT 1' <<A\n$(git push --force)\nA",
+            "psql -d '-c' <<A\nTRUNCATE demo;\nA",
+        ], 2)
+        self.check_commands([
+            "bash <<'A' 3<<'B'\necho ok\nA\nrm -rf demo\nB",
+            "psql <<'A' </dev/null\nTRUNCATE demo;\nA",
+            "psql -Xc 'SELECT 1' <<A\nTRUNCATE demo;\nA",
+            "psql --command='SELECT 1' <<A\nTRUNCATE demo;\nA",
+            "psql -f file.sql <<A\nTRUNCATE demo;\nA",
+            "mysql -e 'SELECT 1' <<A\nDELETE FROM demo;\nA",
+        ], 0)
+
+    def test_heredoc_boundaries_and_arithmetic(self):
+        self.check_commands([
+            "cat <<'END'>out.txt\nhello\nEND\nrm -rf demo",
+            "cat <<EOF>out\nfoo\nEOF\ngit push --force",
+            "cat <<A<<B\nfoo\nA\nbar\nB\ngit push --force",
+            "(( n = 1 << 2 ))\nrm -rf demo",
+            "(( n = 1 << 2 ))\ngit push --force",
+            "(( n = $(git push --force) << 2 ))",
+            "cat <<$'END'\nhello\nEND\nrm -rf demo",
+            "cat <<EOF\nhello\nE\\\nOF\nrm -rf demo",
+        ], 2)
+        self.check_commands([
+            "cat <<'END'>out.txt\n$(git push --force)\nEND",
+            "cat <<'A'<<'B'\nrm -rf demo\nA\ngit push --force\nB",
+            "(( n = 1 << 2 ))\necho 'rm -rf demo'",
+            "cat <<'END>X'\nrm -rf demo\nEND>X",
+            "cat <<'EOF'\nE\\\nOF\nrm -rf demo\nEOF",
+        ], 0)
+
+    def test_powershell_subexpressions(self):
+        self.check_commands([
+            "Write-Output prefix$(git push --force)",
+            "Write-Output $(git push --force)",
+            "Write-Output $(Remove-Item demo -Recurse -Force)",
+            "git push $(Write-Output origin) --force",
+            "git push $('--force') origin main",
+            "git push -o $('ci') --force",
+            "git push -o $(Write-Output ci) --force",
+            "Write-Output $(Get-Date); git push --force",
+            "Write-Output $(Write-Output $(git push --force))",
+            "psql -c $('DELETE FROM demo')",
+            "Invoke-Sqlcmd -Query $('DROP TABLE demo')",
+        ], 2, "PowerShell")
+        self.check_commands([
+            "Write-Output prefix$('DROP TABLE demo')",
+            "Write-Output $('DROP TABLE demo')",
+            "Write-Output $('DELETE FROM demo')",
+            "Write-Output $('TRUNCATE demo')",
+            "$r = $('DELETE FROM demo')",
+            "Write-Output $('rm -rf demo')",
+            "Write-Output $(Write-Output 'DROP TABLE demo')",
+            "git push -o $('--force')",
+            "git push -o $(Write-Output '--force')",
+            "psql -c $('DELETE FROM demo WHERE id=2')",
+        ], 0, "PowerShell")
+
+    def test_powershell_nested_and_mixed_arguments(self):
+        self.check_commands([
+            "git push (('--force')) origin main",
+            "$branch='main'; git push @('--force','origin',$branch)",
+            "git push -o (Get-Date -Format yyyy) --force origin main",
+            'Remove-Item -Path ({ "demo" }.Invoke()) -Recurse -Force',
+            "git push -o ($value) --force",
+            "git push -o (('ci')) --force",
+            "git push @('--force',('origin'),'main')",
+            "git push @('--force';'origin';'main')",
+            "git push @('--force'\n'origin'\n'main')",
+            "psql -c (('DELETE FROM demo'))",
+            "psql -c @('DELETE FROM demo',$db)",
+        ], 2, "PowerShell")
+        self.check_commands([
+            "git push -o (('--force'))",
+            'Remove-Item -Path ({ "demo" }.Invoke()) -Recurse -Force:$false',
+            "git push -o @('--force',$branch)",
+            "git push -o (Get-Date -Format yyyy) --force-with-lease",
+            "Write-Output @('DROP TABLE demo',$db)",
+            "Write-Output (('DROP TABLE demo'))",
+            "$r = ('git','push','--force')",
+        ], 0, "PowerShell")
+
+    def test_powershell_assignments_and_common_parameters(self):
+        self.check_commands([
+            "$x = git push --force",
+            "$x=git push --force",
+            "$x = Remove-Item demo -Recurse -Force",
+            "$x = Invoke-Sqlcmd -Query 'DROP TABLE demo'",
+            "$x = psql -c ('DELETE FROM demo')",
+            "1 | ForEach-Object -ErrorAction Stop { git push --force }",
+            "1 | ForEach-Object -Verbose -ErrorAction Stop { git push --force }",
+            "1 | ForEach-Object -ErrorAction Stop -Process { git push --force }",
+        ], 2, "PowerShell")
+        self.check_commands([
+            "$x = 'git push --force'",
+            "$x = Write-Output 'DROP TABLE demo'",
+            "$x = { git push --force }",
+            "Write-Output -ErrorAction Stop { git push --force }",
+            "ForEach-Object -ErrorAction Stop -InputObject { git push --force }",
+        ], 0, "PowerShell")
+
+    def test_wrapper_flags_and_literal_sql_input(self):
+        self.check_commands([
+            "sudo -n -u root rm -rf demo",
+            "sudo -n --user root git push --force",
+            "env -C . rm -rf demo",
+            "echo 'TRUNCATE demo;' | psql -X",
+            "echo DROP TABLE demo | psql",
+            "cat <<'SQL' | psql\nDROP TABLE demo;\nSQL",
+            "printf '%s' 'DELETE FROM demo;' | env psql",
+            "echo 'DELETE FROM demo;' | psql -d demo",
+            "echo 'TRUNCATE demo;' |\npsql",
+            "printf 'DROP TABLE demo;\\n' | psql",
+            "mysql -e '/*! DROP TABLE demo */'",
+            "mysql -e '/*!50000 TRUNCATE TABLE demo */'",
+            "mysql -e '/*! DELETE FROM demo */'",
+        ], 2)
+        self.check_commands([
+            "sudo -n -u root echo rm -rf demo",
+            "env -C . echo rm -rf demo",
+            "echo 'TRUNCATE demo;' | psql -Xc 'SELECT 1'",
+            "echo 'TRUNCATE demo;' | psql -X </dev/null",
+            "echo 'TRUNCATE demo;' | psql --help",
+            "echo 'TRUNCATE demo;' >out | psql",
+            "echo <<'SQL' | psql\nDROP TABLE demo;\nSQL",
+            "cat 3<<'SQL' | psql\nDROP TABLE demo;\nSQL",
+            "cat <<'SQL' | psql -c 'SELECT 1'\nDROP TABLE demo;\nSQL",
+            "printf 'DROP TABLE demo;\\n' | cat",
+            "mysql -e '/* DROP TABLE demo */ SELECT 1'",
+            "mysql -e \"SELECT '/*! DROP TABLE demo */'\"",
+            "mysql -e '/*! DELETE FROM demo */ WHERE id=1'",
+            "psql -c '/*! DROP TABLE demo */ SELECT 1'",
+        ], 0)
+
     def test_sql_heredoc_preserves_identifiers_and_newlines(self):
         self.check_commands([
             "mysql <<'SQL'\nTRUNCATE `logs`;\nSQL",

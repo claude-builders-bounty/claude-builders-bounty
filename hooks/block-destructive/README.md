@@ -122,7 +122,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 205 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 213 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -130,11 +130,11 @@ cases (comments/quotes/echo vs. real execution through substitutions, `sh -c`,
 `eval`, `xargs`, `docker exec`, heredocs), multiline commands (the C1
 regression: a plain newline must never disable the check), SQL comments,
 quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
-query flags, quoted heredoc identifiers, SQL escapes, RETURNING aliases,
+query flags, heredoc descriptors and delimiters, SQL escapes, RETURNING aliases,
 TRUNCATE columns, SQL values that start with a dash, `git push -o` option values
 (including attached values with dashes), PowerShell script blocks
 (including assigned `switch` expressions and common cmdlet options), parenthesized
-arguments, literal arrays and `-Recurse:$true` switches, bash
+arguments, subexpressions, mixed arrays and `-Recurse:$true` switches, Bash
 loop headers as data, the hook protocol end-to-end (stdin JSON, exit codes,
 stderr message, structured log, JSON output mode), protocol-error and
 internal-error logging, UTF-8 commands, concurrent logging, the escape hatch,
@@ -181,20 +181,30 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   (extend `DB_CLIENTS` in the script to add more) or as a bare statement
   typed straight into the shell (`drop table x`, `delete from t`); SQL hidden
   in files or dynamically generated scripts is out of scope. The hook
-  reads SQL heredocs directly. In Bash it also checks simple literal
-  `echo` and `printf` pipelines into `psql`, `mysql`, `mariadb`, `sqlite3`
-  or `duckdb` with at most a database name. Dialect
-  details are client-dependent (`#` is a comment only for the MySQL family,
-  dollar quoting only for PostgreSQL). Backslash escapes assume MySQL's
-  default mode and PostgreSQL's `E'...'` strings. The hook recognises common client
-  flags including `psql -c` / `--command` and `mysql -e` / `--execute`,
-  with attached or separate arguments. Other clients use a shared subset
-  of options. Unusual options and dynamically constructed SQL can be missed.
+  checks the last input redirection on descriptor 0. Unquoted heredoc
+  substitutions are checked even on other descriptors. Descriptor
+  duplication, complex redirects and generated delimiters can be missed.
+- In Bash, simple literal `echo`, `printf` and `cat` heredoc pipelines
+  into `psql`, `mysql` and `mariadb` are checked. For `sqlite3` and `duckdb`
+  this is limited to a bare client or a single database name. Formatting,
+  extra pipeline stages and nonliteral input can hide SQL. The hook
+  recognises `psql -c` / `--command`, `-f` / `--file` and `mysql -e` /
+  `--execute` with attached or separate values. These override implicit
+  stdin. An explicit `psql -f -` still reads it.
+- SQL parsing depends on the client. The hook skips arguments of common
+  psql metacommands such as `\echo` and `\set` and recognises `\g` as
+  a query boundary. It does not interpret psql scripts or variables.
+  Backslash escapes assume MySQL's default mode and PostgreSQL's `E'...'`
+  strings. The MySQL family treats `#` as a line comment and checks
+  `/*! ... */` as executable SQL even if a server version condition might
+  prevent execution. Unsupported client options or modes can change results.
 - A bare `truncate` command with any flag-like argument is treated as the
   coreutils utility, not as SQL (`truncate --help`, `truncate -s 1M img`
   pass). The SQL detector requires a target and a statement boundary
-  (start of input or a semicolon). This leaves columns, aliases and the
-  numeric `TRUNCATE(x, d)` function alone.
+  (start of input, a semicolon or a psql send command). For `sqlcmd`,
+  `osql` and `Invoke-Sqlcmd` it also recognises `TRUNCATE TABLE name`
+  after a statement without a semicolon. A bare `TRUNCATE` without a
+  target, columns, aliases and `TRUNCATE(x, d)` are left alone.
 - SQL `WHERE` detection ignores comments and quoted literals: a `WHERE`
   inside `-- ...`, `# ...`, `/* ... */` or `'...'` does not count as a real
   clause, and destructive words inside a quoted literal are not treated as
@@ -204,8 +214,11 @@ generated registration** (direct argv and, on Windows, through Git Bash).
 - PowerShell checks cover control flow, literal blocks called with `&`,
   dot sourcing or `.Invoke()`, and common cmdlets such as
   `ForEach-Object -Process` and `Where-Object -FilterScript`. Blocks passed
-  to `Write-Output` or stored in a variable are data. The hook cannot
-  follow a variable to a later invocation or resolve custom invokers.
+  to `Write-Output` or stored in a variable are data. Literal arguments
+  in simple nested lists and mixed arrays are checked. The hook does not
+  track variable values across statements, evaluate arbitrary expressions
+  or resolve custom invokers. For example, `$flag='--force'; git push $flag`
+  can pass because the flag is supplied only through a variable.
 - Wrapper and redirection support is partial. For example, `nice -n 10`
   before a command or a command immediately following a PowerShell
   here-string can hide it from the parser.
