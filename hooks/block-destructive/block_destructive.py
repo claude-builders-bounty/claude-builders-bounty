@@ -303,6 +303,10 @@ class Redirect(Word):
         self.fd = fd
 
 
+class LiteralPipe(Redirect):
+    """Literal output from one pipeline stage, for supported SQL clients."""
+
+
 class Heredoc(Redirect):
     def read_body(self, text, i, delimiter, strip_tabs):
         lines = []
@@ -792,27 +796,10 @@ def _ps_literal_args(tokens, start):
     return [], start
 
 
-def _literal_sql_pipe(words, tokens, start):
-    """Recognize simple literal producers feeding supported SQL clients.
-    Query options and overriding redirections are handled on the consumer.
+def _literal_sql_pipe(words):
+    """Supply the next segment's default stdin before its own redirects.
+    Check the consumer only after resolving wrappers and their stdin flags.
     """
-    consumer = []
-    for i in range(start, len(tokens)):
-        if not isinstance(tokens[i], Word):
-            break
-        if not isinstance(tokens[i], Redirect):
-            consumer.append(tokens[i])
-    index, exe = resolve_executable(consumer)
-    if exe is None:
-        return []
-    client = base_name(exe)
-    if client not in {"psql", "mysql", "mariadb", "sqlite3", "duckdb"}:
-        return []
-    if client in {"sqlite3", "duckdb"}:
-        # Only a bare client or a single database name, never db QUERY.
-        rest = consumer[index + 1:]
-        if len(rest) > 1 or (rest and rest[0].text.startswith("-")):
-            return []
     if any(isinstance(w, Redirect) and w.fd == "1" for w in words):
         return []
     argv, stdin = _argv_and_stdin(words)
@@ -820,17 +807,18 @@ def _literal_sql_pipe(words, tokens, start):
         return []
     args = [word.text for word in argv]
     args[0] = args[0].rsplit("/", 1)[-1]
-    if args == ["cat"] and stdin and not stdin.subs:
-        return [Redirect(stdin.text, quoted=True)]
+    if args == ["cat"] and stdin and not isinstance(stdin, LiteralPipe) and not stdin.subs:
+        return [LiteralPipe(stdin.text, quoted=True)]
     if args[0] == "echo" and len(args) > 1:
         if args[1] == "-n":
-            return [Redirect(" ".join(args[2:]), quoted=True)]
+            return [LiteralPipe(" ".join(args[2:]), quoted=True)]
         if not re.match(r"^-[neE]+$", args[1]):
-            return [Redirect(" ".join(args[1:]) + "\n", quoted=True)]
+            return [LiteralPipe(" ".join(args[1:]) + "\n", quoted=True)]
     if len(args) == 2 and args[0] == "printf" and not re.search(r"%|\\(?!n)", args[1]):
-        return [Redirect(args[1].replace(r"\n", "\n"), quoted=True)]
-    if len(args) == 3 and args[0] == "printf" and args[1] in ("%s", r"%s\n"):
-        return [Redirect(args[2], quoted=True)]
+        return [LiteralPipe(args[1].replace(r"\n", "\n"), quoted=True)]
+    if len(args) == 3 and args[0] == "printf" and args[1] in ("%s", r"%s\n", "%s\n"):
+        suffix = "" if args[1] == "%s" else "\n"
+        return [LiteralPipe(args[2] + suffix, quoted=True)]
     return []
 
 
@@ -898,7 +886,7 @@ def split_segments(tokens, split_braces=False):
                 literal_end = i
                 while literal_end + 1 < len(tokens) and tokens[literal_end + 1] == (NL,):
                     literal_end += 1
-                words = _literal_sql_pipe(words, tokens, literal_end + 1)
+                words = _literal_sql_pipe(words)
             else:
                 words = []
     segments.append(words)
@@ -1268,6 +1256,13 @@ OTHER_VALUES = {"-d", "-D", "-h", "-p", "-P", "-U", "-u", "-n",
 def _sql_payload_words(words, exe_name, stdin=None):
     """Yield query arguments separately from positional SQL (e.g. stdin).
     The first option taking a value ends a short-option cluster."""
+    if isinstance(stdin, LiteralPipe):
+        if exe_name in {"sqlite3", "duckdb"}:
+            # Only a bare client or a single database name, never db QUERY.
+            if len(words) > 1 or (words and words[0].text.startswith("-")):
+                stdin = None
+        elif exe_name not in {"psql", "mysql", "mariadb"}:
+            stdin = None
     clustered = exe_name in POSTGRES_FAMILY or exe_name in MYSQL_FAMILY
     if exe_name in POSTGRES_FAMILY:
         queries, values = PSQL_QUERIES, PSQL_VALUES
@@ -1419,15 +1414,15 @@ def shell_c_operand(words, powershell=False, stdin=None, bash=False):
     if command:
         # Arguments following the script are $0, $1 ... and remain data.
         return words[i:i + 1]
-    if stdin is not None and (read_stdin or i == len(words)):
+    if (stdin is not None and not isinstance(stdin, LiteralPipe)
+            and (read_stdin or i == len(words))):
         return [stdin]
     return []
 
 
-def _argv_and_stdin(words):
-    """Use only the last redirection on descriptor zero for stdin."""
+def _argv_and_stdin(words, stdin=None):
+    """The last redirect on descriptor zero overrides inherited stdin."""
     argv = []
-    stdin = None
     for word in words:
         if isinstance(word, Redirect):
             if word.fd == "0":
@@ -1438,10 +1433,12 @@ def _argv_and_stdin(words):
 
 
 def _exec_command(exe_name, words):
-    """Find the command after exec options and the container or pod name."""
+    """Return the remote command and whether exec forwards local stdin."""
     start = next((i + 1 for i, w in enumerate(words) if w.text == "exec"), None)
     if start is None:
-        return []
+        return [], False
+    forward = False
+    stdin_flag = "--stdin" if exe_name == "kubectl" else "--interactive"
     if exe_name == "kubectl":
         values = {"-n", "--namespace", "-c", "--container", "--context", "--kubeconfig"}
     else:
@@ -1454,9 +1451,13 @@ def _exec_command(exe_name, words):
         if arg == "--":
             # Before the target this terminates options. After the pod
             # it separates kubectl arguments from the remote command.
-            return words[i + (1 if have_target else 2):]
+            i += 1 if have_target else 2
+            break
         if arg.startswith("-"):
-            # -it and attached values like --user=root take one word.
+            # Only recognise boolean clusters, never an "i" in -uadmin.
+            flag, sep, value = arg.partition("=")
+            if flag == stdin_flag or (re.fullmatch(r"-[it]+", flag) and "i" in flag):
+                forward = not sep or value.lower() in ("1", "t", "true")
             i += 2 if arg in values else 1
         elif have_target:
             break
@@ -1465,11 +1466,10 @@ def _exec_command(exe_name, words):
             i += 1
             if exe_name != "kubectl":
                 break
-    return words[i:]
+    return words[i:], forward
 
 
-
-def analyze_words(words, dialect, depth=0):
+def analyze_words(words, dialect, depth=0, stdin=None):
     """Analyse the words of one simple-command segment. Returns a list of
     reason codes."""
     if depth > 4:
@@ -1486,7 +1486,7 @@ def analyze_words(words, dialect, depth=0):
                         reasons.append(reason)
 
     # All substitutions above run, even in an overridden redirection.
-    words, stdin = _argv_and_stdin(words)
+    words, stdin = _argv_and_stdin(words, stdin)
     exe_index, exe = resolve_executable(words)
     if exe is None:
         return reasons
@@ -1535,8 +1535,11 @@ def analyze_words(words, dialect, depth=0):
             if rest and rest[0].text == "--":
                 rest = rest[1:]
             script = " ".join(word.text for word in rest)
-            for token_list in split_segments(tokenize(script, dialect)):
-                for reason in analyze_words(token_list, dialect, depth + 1):
+            segments = split_segments(tokenize(script, dialect))
+            # Multiple commands may consume different parts of the stream.
+            inherited = stdin if len(segments) == 1 else None
+            for token_list in segments:
+                for reason in analyze_words(token_list, dialect, depth + 1, inherited):
                     if reason not in reasons:
                         reasons.append(reason)
         elif exe_name == "xargs":
@@ -1557,9 +1560,9 @@ def analyze_words(words, dialect, depth=0):
 
     # Container/remote wrappers: `docker exec <c> ...`, `kubectl exec <c> -- ...`
     if exe_name in ("docker", "podman", "kubectl", "helm"):
-        inner = _exec_command(exe_name, rest)
+        inner, forward = _exec_command(exe_name, rest)
         if inner:
-            for reason in analyze_words(inner + ([stdin] if stdin else []), dialect, depth + 1):
+            for reason in analyze_words(inner, dialect, depth + 1, stdin if forward else None):
                 if reason not in reasons:
                     reasons.append(reason)
 

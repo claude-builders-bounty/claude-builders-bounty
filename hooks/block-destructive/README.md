@@ -123,7 +123,7 @@ so you can script against it.
 ## Tests
 
 ```bash
-python3 -m unittest -v test_block_destructive    # 227 tests, stdlib only
+python3 -m unittest -v test_block_destructive    # 232 tests, stdlib only
 ```
 
 The suite covers: normal commands that must pass, every blocked pattern, trap
@@ -133,9 +133,10 @@ regression: a plain newline must never disable the check), SQL comments,
 quoted identifiers, PostgreSQL dollar quoting, sibling CTEs, client-specific
 query flags, Bash redirection targets, grouped shell options, syntax checks,
 heredoc descriptors and delimiters, ANSI-C quoting, multi-argument `eval`,
-container exec options, psql metacommand escapes, RETURNING aliases,
-TRUNCATE columns, SQL values that start with a dash, `git push -o` option values
-(including attached values with dashes), PowerShell script blocks
+inherited stdin, container exec options, SQL pipelines, psql metacommand
+escapes, RETURNING aliases, TRUNCATE columns, SQL values that start with a
+dash, `git push -o` option values (including attached values with dashes),
+PowerShell script blocks
 (including assigned `switch` expressions and common cmdlet options), parenthesized
 arguments, subexpressions, mixed arrays and `-Recurse:$true` switches, Bash
 loop headers as data, the hook protocol end-to-end (stdin JSON, exit codes,
@@ -205,14 +206,16 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   parses the value as code. Unicode escapes, multibyte sequences and
   generated delimiters can still obscure commands or heredoc boundaries.
 - Bash pipeline checks cover a single literal producer feeding `psql`,
-  `mysql` or `mariadb` directly or through recognised wrappers. For
-  `sqlite3` and `duckdb` the client must be bare or take one database name.
-  Supported producers include `echo` with optional `-n`, a literal `printf`
-  format with simple `\n` escapes, `printf '%s'` or `printf '%s\n'` with one
-  argument, and `cat` reading a literal heredoc. Redirecting stderr alone
-  leaves the pipe connected. Redirecting stdout or replacing the client's
-  stdin overrides the pipe. Other formats, extra stages and generated
-  values can hide SQL.
+  `mysql` or `mariadb`. For `sqlite3` and `duckdb` the client must be bare
+  or take one database name. The hook follows common prefixes such as
+  `sudo -u postgres` and `env`, plus container exec commands that forward
+  stdin (see below). Supported producers include `echo` with optional `-n`,
+  a literal `printf` format with simple `\n` escapes, `printf '%s'`,
+  `printf '%s\n'` or `printf $'%s\n'` with one argument, and `cat` reading
+  a literal heredoc. Redirecting stderr alone leaves the pipe connected.
+  Redirecting the producer's stdout or replacing the client's stdin
+  overrides the pipe. Other formats, extra stages and generated values
+  can hide SQL.
 - `psql -c` / `--command`, `-f` / `--file` and `mysql -e` / `--execute`
   override implicit stdin. An explicit `psql -f -` still reads it.
   `psql -l` / `--list` lists databases and skips query execution.
@@ -257,10 +260,18 @@ generated registration** (direct argv and, on Windows, through Git Bash).
   `$flag='--force'; git push $flag` can pass.
 - Bash `eval` joins multiple arguments with spaces and parses the result
   again. The hook checks both `eval rm -rf cache` and `eval -- rm -rf cache`.
-  Values built from variables may be unavailable to the parser.
-- Wrapper support is partial. The hook recognises common options in
-  `docker exec -i app psql`, `docker exec -it -u root app sh` and
-  `kubectl exec -n dev pod -- psql`. Other options that consume a value
+  A single command can inherit stdin, as in `eval -- psql <<< 'DROP TABLE t'`
+  or `eval bash` with a heredoc. An input redirect inside the evaluated
+  command takes precedence. The hook does not distribute inherited stdin
+  across multiple commands or resolve values built from variables.
+- For SQL pipelines, heredocs and here-strings, `docker exec` and
+  `podman exec` need `-i`, `-it` or `--interactive` to forward input.
+  `kubectl exec` uses `-i`, `-it` or `--stdin`. For example, the hook checks
+  SQL piped to `docker exec -i app psql` or `kubectl exec -n dev -i pod -- psql`.
+  With forwarding omitted or disabled (`--interactive=false` or
+  `--stdin=false`), it still checks command arguments and substitutions
+  in the calling shell. The hook treats `helm exec` like `docker exec`.
+- Wrapper support is partial. Unrecognised options with a separate value
   can hide the executable. For example, `xargs rm -rf` is checked, but
   `xargs -n 1 rm -rf`, `nice -n 10 rm -rf cache` and `find -exec` can pass.
 - `git push --force-with-lease` and refspec force (`git push origin +main`)

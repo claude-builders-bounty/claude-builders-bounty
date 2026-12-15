@@ -1286,6 +1286,92 @@ class TestClientAndShellRegressions(unittest.TestCase):
                 r"echo ok >$'it\'s ok; " + command + "; more'",
             ], 0)
 
+    def test_exec_forwards_literal_stdin(self):
+        for wrapper in ("docker exec -i app", "docker exec --interactive app",
+                        "podman exec -it -u root app", "helm exec -i app",
+                        "kubectl exec -i pod --", "kubectl exec pod --stdin --",
+                        "kubectl exec -n dev pod -it -c worker --"):
+            self.check_commands([
+                f"echo 'DROP TABLE sample;' | {wrapper} psql",
+                f"{wrapper} mysql -N <<'SQL'\nTRUNCATE TABLE sample;\nSQL",
+                f"{wrapper} psql <<< $'DELETE FROM sample;'",
+            ], 2)
+        self.check_commands([
+            "echo 'TRUNCATE TABLE sample;' | kubectl exec -i pod -- psql",
+            "echo 'DELETE FROM sample;' | docker exec -i app psql",
+            "cat <<'SQL' | sudo docker exec --interactive=true app env psql\nDROP TABLE x;\nSQL",
+            "printf '%s' 'DELETE FROM x' | kubectl exec --stdin=true pod -- mysql",
+            "echo 'DROP TABLE x' | docker exec -ti app sqlite3 db",
+        ], 2)
+
+    def test_exec_disconnected_stdin_still_checks_arguments_and_substitutions(self):
+        for wrapper in ("docker exec -u root db", "kubectl exec -n dev db --",
+                        "docker exec --interactive=false app", "kubectl exec --stdin=false pod --",
+                        "podman exec -t db", "helm exec db", "docker exec -i=false db",
+                        "kubectl exec -i pod --stdin=false --", "docker exec -uadmin db"):
+            self.check_commands([
+                f"echo 'DELETE FROM sample;' | {wrapper} psql",
+                f"{wrapper} psql -X <<'SQL'\nDROP TABLE sample;\nSQL",
+                f"{wrapper} mysql <<< 'TRUNCATE TABLE sample;'",
+            ], 0)
+        self.check_commands([
+            "docker exec --interactive=false app psql <<'SQL'\nDROP TABLE sample;\nSQL",
+            "kubectl exec --stdin=false pod -- psql <<'SQL'\nDROP TABLE sample;\nSQL",
+            "docker exec app bash <<< 'rm -rf artifact'",
+        ], 0)
+        self.check_commands([
+            "docker exec --interactive=false app psql -c 'DROP TABLE sample;'",
+            "kubectl exec pod -- mysql -e 'TRUNCATE TABLE sample;'",
+            "docker exec app psql <<SQL\n$(git push --force)\nSQL",
+            "kubectl exec pod -- psql <<< \"$(rm -rf artifact)\"",
+        ], 2)
+
+    def test_exec_input_precedence(self):
+        pipe = "echo 'DROP TABLE sample;' | "
+        for client, query in (("docker exec -i app psql", "-c 'SELECT 1'"),
+                              ("kubectl exec -i pod -- mysql", "-e 'SELECT 1'")):
+            self.check_commands([
+                pipe + client + " </dev/null", pipe + client + " <<< 'SELECT 1'",
+                pipe + client + " <<'SQL'\nSELECT 1;\nSQL",
+                pipe + client + " " + query,
+                f"{client} {query} <<< 'DELETE FROM sample;'",
+                f"{client} {query} <<'SQL'\nDROP TABLE sample;\nSQL",
+            ], 0)
+            self.check_commands([
+                pipe + client + " 2>log", f"echo ok | {client} <<< 'DELETE FROM sample;'",
+            ], 2)
+        self.check_commands([pipe + "docker exec -i app psql -c 'SELECT 1' -f -"], 2)
+        self.check_commands([
+            pipe + "docker exec -i app psql --list", pipe + "docker exec -i app psql -f query.sql",
+            pipe + "docker exec -i app sqlite3 db 'SELECT 1'",
+            "echo 'DROP TABLE sample;' >out | kubectl exec -i pod -- psql",
+        ], 0)
+
+    def test_printf_decoded_newline_pipeline(self):
+        for fmt in (r"'%s\n'", r"$'%s\n'", "'%s\n'"):
+            self.check_commands([f"printf {fmt} 'DROP TABLE sample;' | psql",
+                                 f"printf {fmt} 'DELETE FROM t' | docker exec -i app mysql"], 2)
+            self.check_commands([f"printf {fmt} 'DROP TABLE sample;' >out | psql",
+                                 f"printf {fmt} 'SELECT 1;' | psql"], 0)
+
+    def test_eval_inherits_simple_command_stdin(self):
+        self.check_commands([
+            "eval psql <<'SQL'\nDROP TABLE sample;\nSQL",
+            "eval -- psql <<< $'DELETE FROM sample;'",
+            "eval bash <<'CMD'\nrm -rf artifact\nCMD",
+            "eval -- 'bash -s' <<'CMD'\ngit push --force origin staging\nCMD",
+            "eval -- docker exec -i app mysql <<< 'TRUNCATE TABLE sample;'",
+            "eval 'psql <<< \"DROP TABLE sample;\"' <<< 'SELECT 1'",
+            "echo 'DELETE FROM sample;' | eval -- psql",
+        ], 2)
+        self.check_commands([
+            "eval 'psql </dev/null' <<< 'DROP TABLE sample;'",
+            "eval 'mysql -e \"SELECT 1\"' <<< 'DELETE FROM sample;'",
+            "eval 'psql -c \"SELECT 1\"' <<'SQL'\nDROP TABLE sample;\nSQL",
+            "eval -- sh <<'CMD'\necho 'rm -rf artifact'\nCMD",
+            "eval 'cat; psql' <<< 'DROP TABLE sample;'",
+        ], 0)
+
     def test_eval_multiple_operands(self):
         self.check_commands([
             "eval rm -rf cache", "eval git push --force origin main",
