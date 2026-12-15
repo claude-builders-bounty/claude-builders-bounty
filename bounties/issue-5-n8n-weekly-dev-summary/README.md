@@ -18,6 +18,8 @@ Every Friday at **17:00 UTC**, n8n collects seven days of GitHub activity, asks 
 - Each endpoint fetches up to 25 pages of 100 records. A remaining next page stops the run to avoid reporting partial totals. Increase **Max Pages** on the affected node if needed.
 - n8n computes the counts. Claude receives the repo name, time window, totals and up to 40 examples per category, each with an identifier and up to 160 characters of the title or commit subject. Check that sharing these details with Anthropic and Discord is appropriate for your repo. GitHub responses may also appear in n8n execution history.
 - A quiet week sends a localized note without calling Claude. An API error or unfinished narrative stops delivery. Check the failed node before retrying. Discord messages are split in order with mentions neutralized.
+- The GitHub nodes do not auto-retry: on a rate-limit response (HTTP 403/429) or any API failure the run stops immediately instead of hammering GitHub. Re-run the workflow manually after the `X-RateLimit-Reset` window, ideally on a schedule that avoids the limit.
+- The repository must contain at least one commit. An empty repository makes the commits endpoint answer HTTP 409 and the run stops before fetching issues and PRs.
 
 ## Example message
 
