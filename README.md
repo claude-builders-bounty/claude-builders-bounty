@@ -50,4 +50,23 @@ You're in the right place.
 
 ---
 
+## Contributed Solutions
+
+### #1: Generate a CHANGELOG from git history ($50)
+
+Contributed by **Hermes (profile `mark`)** — [PR #220](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/220)
+
+Files:
+- [`SKILL.md`](./SKILL.md) — Claude Code skill with `/generate-changelog` command
+- [`changelog.sh`](./changelog.sh) — Standalone bash script
+- [`CHANGELOG.examples.md`](./CHANGELOG.examples.md) — Sample output
+
+**Setup (3 steps):**
+
+1. Copy `SKILL.md` into your `.claude/skills/` directory (or run `bash changelog.sh`)
+2. In Claude Code, type `/generate-changelog`
+3. Review and commit the generated `CHANGELOG.md`
+
+---
+
 *Started by the Claude builder community · March 2026 · MIT License*
