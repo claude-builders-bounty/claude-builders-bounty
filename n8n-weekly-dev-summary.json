@@ -1,0 +1,410 @@
+{
+  "name": "Weekly GitHub Dev Summary (Claude)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "interval": 1
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1",
+      "name": "Cron Trigger",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [
+        250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "daysOfWeek": [
+            {
+              "day": "Friday"
+            }
+          ],
+          "hours": [
+            {
+              "field": "hours",
+              "hour": 17
+            }
+          ],
+          "minutes": [
+            {
+              "field": "minutes",
+              "minute": 0
+            }
+          ]
+        }
+      },
+      "id": "2",
+      "name": "Set Time Variables",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        450,
+        300
+      ],
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "github_repo",
+              "value": "={{ $githubRepo }}"
+            },
+            {
+              "name": "destination_channel",
+              "value": "={{ $destinationChannel }}"
+            },
+            {
+              "name": "language",
+              "value": "={{ $language }}"
+            },
+            {
+              "name": "week_start",
+              "value": "={{ $now.subtract(7, 'days').format('YYYY-MM-DD') }}"
+            },
+            {
+              "name": "week_end",
+              "value": "={{ $now.format('YYYY-MM-DD') }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $githubRepo }}/commits?since={{ $week_start }}T00:00:00Z&until={{ $week_end }}T23:59:59Z&per_page=100",
+        "options": {
+          "authentication": "genericAuthType",
+          "genericAuthType": {
+            "type": "genericAuthType",
+            "parameters": {
+              "authType": "bearer",
+              "sendBody": false,
+              "bearerToken": "={{ $githubToken }}"
+            }
+          },
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-weekly-summary/1.0"
+            }
+          ]
+        },
+        "responseFormat": "json",
+        "responseKeys": []
+      },
+      "id": "3",
+      "name": "Fetch Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        650,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $githubRepo }}/issues?state=closed&since={{ $week_start }}T00:00:00Z&until={{ $week_end }}T23:59:59Z&per_page=100",
+        "options": {
+          "authentication": "genericAuthType",
+          "genericAuthType": {
+            "type": "genericAuthType",
+            "parameters": {
+              "authType": "bearer",
+              "sendBody": false,
+              "bearerToken": "={{ $githubToken }}"
+            }
+          },
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-weekly-summary/1.0"
+            }
+          ]
+        },
+        "responseFormat": "json",
+        "responseKeys": []
+      },
+      "id": "4",
+      "name": "Fetch Closed Issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        650,
+        350
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $githubRepo }}/pulls?state=closed&since={{ $week_start }}T00:00:00Z&until={{ $week_end }}T23:59:59Z&per_page=100",
+        "options": {
+          "authentication": "genericAuthType",
+          "genericAuthType": {
+            "type": "genericAuthType",
+            "parameters": {
+              "authType": "bearer",
+              "sendBody": false,
+              "bearerToken": "={{ $githubToken }}"
+            }
+          },
+          "headers": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-weekly-summary/1.0"
+            }
+          ]
+        },
+        "responseFormat": "json",
+        "responseKeys": []
+      },
+      "id": "5",
+      "name": "Fetch Closed PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        650,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "summary_prompt",
+              "value": "={{ `You are a technical writer creating a weekly development summary for a GitHub repository. The language is {{ $language }}.\n\nHere is the activity for the week of {{ $week_start }} to {{ $week_end }}:\n\n## Commits ({{ $commits.length }} total)\n{{ $commits.map(c => `- ${{c.commit.message.split('\\n')[0]}} (by ${{c.commit.author.name}})`).join('\\n') || 'None' }}\n\n## Closed Issues ({{ $issues.length }} total)\n{{ $issues.map(i => `- #${{i.number}}: ${{i.title}} (by ${{i.user.login}})`).join('\\n') || 'None' }}\n\n## Merged PRs ({{ $prs.length }} total)\n{{ $prs.map(p => `- #${{p.number}}: ${{p.title}} (by ${{p.user.login}}, merged by ${{p.merged_by.login || 'unknown'}})`).join('\\n') || 'None' }}\n\nPlease write a narrative summary (3-5 paragraphs) covering:\n1. Overall activity level and themes\n2. Notable features or fixes shipped\n3. Bug fixes and issues resolved\n4. Upcoming work or areas needing attention\n\nWrite in a professional but conversational tone suitable for a team newsletter.` }}"
+            },
+            {
+              "name": "formatted_commits",
+              "value": "={{ $commits.map(c => `- ${c.commit.message.split('\\n')[0]} (by ${c.commit.author.name})`).join('\\n') || 'None' }}"
+            },
+            {
+              "name": "formatted_issues",
+              "value": "={{ $issues.map(i => `- #${i.number}: ${i.title} (by ${i.user.login})`).join('\\n') || 'None' }}"
+            },
+            {
+              "name": "formatted_prs",
+              "value": "={{ $prs.map(p => `- #${p.number}: ${p.title} (by ${p.user.login}, merged by ${p.merged_by.login || 'unknown'})`).join('\\n') || 'None' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6",
+      "name": "Prepare Summary Prompt",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        850,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.anthropic.com/v1/messages",
+        "method": "POST",
+        "jsonParameters": true,
+        "options": {
+          "authentication": "genericAuthType",
+          "genericAuthType": {
+            "type": "genericAuthType",
+            "parameters": {
+              "authType": "headerAuth",
+              "sendBody": false,
+              "headerName": "x-api-key",
+              "value": "={{ $anthropicApiKey }}"
+            }
+          },
+          "headers": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ],
+          "responseFormat": "json",
+          "responseKeys": []
+        },
+        "bodyParametersJson": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 1500,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"{{ $summary_prompt }}\"\n    }\n  ]\n}"
+      },
+      "id": "7",
+      "name": "Call Claude API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1050,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "weekly_summary",
+              "value": "={{ $anthropic.content[0].text }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8",
+      "name": "Extract Summary Text",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        1250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "webhookUrl": "={{ $discordWebhookUrl }}",
+        "text": "={{ `\\n\\n**Weekly Dev Summary ({{ $week_start }} to {{ $week_end }})**\\n\\n{{ $weekly_summary }}\\n\\n---\\nRepository: {{ $githubRepo }}` }}",
+        "options": {}
+      },
+      "id": "9",
+      "name": "Send to Discord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1450,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Cron Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set Time Variables",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Time Variables": {
+      "main": [
+        [
+          {
+            "node": "Fetch Commits",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Closed Issues",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Closed PRs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Commits": {
+      "main": [
+        [
+          {
+            "node": "Prepare Summary Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Closed Issues": {
+      "main": [
+        [
+          {
+            "node": "Prepare Summary Prompt",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Fetch Closed PRs": {
+      "main": [
+        [
+          {
+            "node": "Prepare Summary Prompt",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Prepare Summary Prompt": {
+      "main": [
+        [
+          {
+            "node": "Call Claude API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Claude API": {
+      "main": [
+        [
+          {
+            "node": "Extract Summary Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Summary Text": {
+      "main": [
+        [
+          {
+            "node": "Send to Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "id": "weekly-dev-summary",
+  "meta": {
+    "instanceId": "n8n-weekly-dev-summary",
+    "templateCredsSetupFinished": true
+  }
+}
