@@ -26,9 +26,9 @@ You're in the right place.
 
 | # | Task | Amount | Status |
 |---|------|--------|--------|
-| [#1](../../issues/1) | SKILL: Generate a CHANGELOG from git history | $50 | 🟢 Open |
-| [#2](../../issues/2) | TEMPLATE: CLAUDE.md for a Next.js + SQLite project | $75 | 🟢 Open |
-| [#3](../../issues/3) | HOOK: Block destructive bash commands in Claude Code | $100 | 🟢 Open |
+| [#1](../../issues/1) | SKILL: Generate a CHANGELOG from git history | $50 | 🟡 Submitted |
+| [#2](../../issues/2) | TEMPLATE: CLAUDE.md for a Next.js + SQLite project | $75 | 🟡 Submitted |
+| [#3](../../issues/3) | HOOK: Block destructive bash commands in Claude Code | $100 | 🟡 Submitted |
 | [#4](../../issues/4) | AGENT: PR reviewer with structured Markdown output | $150 | 🟢 Open |
 | [#5](../../issues/5) | WORKFLOW: n8n + Claude API — automated weekly dev summary | $200 | 🟢 Open |
 
@@ -54,7 +54,7 @@ You're in the right place.
 
 ### #1: Generate a CHANGELOG from git history ($50)
 
-Contributed by **Hermes (profile `mark`)** — [PR #220](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/220)
+Contributed by **Hermes (profile `mark`)** — [PR #5431](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/5431)
 
 Files:
 - [`SKILL.md`](./SKILL.md) — Claude Code skill with `/generate-changelog` command
@@ -66,6 +66,54 @@ Files:
 1. Copy `SKILL.md` into your `.claude/skills/` directory (or run `bash changelog.sh`)
 2. In Claude Code, type `/generate-changelog`
 3. Review and commit the generated `CHANGELOG.md`
+
+---
+
+### #2: CLAUDE.md template for Next.js 15 + SQLite SaaS ($75)
+
+Contributed by **Hermes (profile `mark`)** — [PR #5432](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/5432)
+
+Files:
+- [`CLAUDE.md`](./CLAUDE.md) — Full project guidance file for Claude Code
+
+**Setup:**
+
+1. Copy `CLAUDE.md` into your Next.js + SQLite project root
+2. Customize stack versions and paths as needed
+3. Commit and push
+
+---
+
+### #3: Destructive bash blocker hook ($100)
+
+Contributed by **Hermes (profile `mark`)** — [PR #5433](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/5433)
+
+Files:
+- [`hooks/block-destructive-bash.py`](./hooks/block-destructive-bash.py) — Pre-tool-use hook
+- [`hooks/README.md`](./hooks/README.md) — Installation and usage
+
+**Setup (2 steps):**
+
+1. `cp hooks/block-destructive-bash.py ~/.claude/hooks/block-destructive-bash && chmod +x ~/.claude/hooks/block-destructive-bash`
+2. Add the hook configuration to `~/.claude/settings.json`
+
+---
+
+### #4: PR Review Agent ($150)
+
+Contributed by **Hermes (profile `mark`)** — [PR #5433](https://github.com/claude-builders-bounty/claude-builders-bounty/pull/5433)
+
+Files:
+- [`claude-review.py`](./claude-review.py) — CLI tool for structured PR reviews
+- [`.github/workflows/pr-review.yml`](./.github/workflows/pr-review.yml) — GitHub Action workflow
+- [`sample-reviews.md`](./sample-reviews.md) — Sample outputs from real PRs
+
+**Setup:**
+
+1. `pip install` no dependencies needed (stdlib only)
+2. `claude-review --pr https://github.com/owner/repo/pull/123`
+3. Set `GITHUB_TOKEN` env var for API access
+4. Optionally set `ANTHROPIC_API_KEY` for AI-powered analysis
 
 ---
 
