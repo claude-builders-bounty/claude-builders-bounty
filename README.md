@@ -51,3 +51,15 @@ You're in the right place.
 ---
 
 *Started by the Claude builder community · March 2026 · MIT License*
+
+## Generate a changelog
+
+1. Copy `changelog.sh` and `changelog.py` into a Git checkout with Bash and Python 3.9+.
+2. Preview the current repository with `bash changelog.sh --stdout`.
+3. Run `bash changelog.sh` to update `CHANGELOG.md` in the working directory.
+
+Only the marked Unreleased block is regenerated. A hand-written Unreleased heading is left untouched and stops the write. Review the preview before publishing, since commit subjects can contain internal details.
+
+The tool considers non-merge commits after the nearest reachable tag, or all reachable non-merge commits if untagged. Use a complete checkout with tags. Prefixes such as `feat(ui):`, `fix!:` and `remove:` become Added, Fixed and Removed. Other subjects fall back to Changed. No package install or network connection is needed.
+
+Run `bash test.sh` for isolated regression tests. See [sample output](SAMPLE.md) from two public GitHub checkouts.
