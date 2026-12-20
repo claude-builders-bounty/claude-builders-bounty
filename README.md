@@ -51,3 +51,15 @@ You're in the right place.
 ---
 
 *Started by the Claude builder community · March 2026 · MIT License*
+
+## Generate a changelog
+
+1. Copy `changelog.sh` into a Git repository with at least one commit. Use Bash, Git and Python 3.9+ with full history and tags available.
+2. From that repository, run `bash changelog.sh`.
+3. Review `CHANGELOG.md` in the repository root before committing it.
+
+The script uses the closest reachable tag selected by `git describe --tags` (including lightweight tags). Without tags it reads the full history. It skips merge commits and groups subjects by their first word or Conventional Commit type. For example, `feat(cli):` goes under Added, `fix!:` under Fixed, and `remove:` under Removed. Other subjects go under Changed. Empty groups are omitted.
+
+Reruns replace only the block between `<!-- changelog:start -->` and `<!-- changelog:end -->`. Keep handwritten notes outside that block. To preserve an existing Unreleased section, rename it before the first run. When cutting a release, move the finished entries outside the markers before regenerating.
+
+Run `bash test-changelog.sh` alongside the generator to exercise it in a temporary Git repository.
