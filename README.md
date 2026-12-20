@@ -51,3 +51,14 @@ You're in the right place.
 ---
 
 *Started by the Claude builder community · March 2026 · MIT License*
+
+## claude_review.py
+
+Structured heuristic review of a PR diff (summary, risks, suggestions, confidence). No API key.
+
+```bash
+python3 claude_review.py --pr https://github.com/owner/repo/pull/123
+python3 claude_review.py --pr owner/repo#123 --out review.md
+```
+
+Sample outputs: `samples/` (real PRs #5441 and #5443). As a GitHub Action, comment out the workflow at `.github/workflows/claude-review.yml` into your repo.
