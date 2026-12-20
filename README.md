@@ -1,53 +1,51 @@
-# Claude Builders Bounty 🤖
+# guard.py — PreToolUse hook for Claude Code
 
-> A community bounty board for Claude Code builders.
+Blocks the handful of bash commands that are expensive to undo, logs every block,
+and tells Claude why so it can pick a safer command.
 
-Building with Claude Code? Have tasks to delegate?
-Want to get paid for contributing to AI projects?
-You're in the right place.
+## Install (2 commands)
 
----
+```bash
+mkdir -p ~/.claude/hooks && curl -fsSL https://raw.githubusercontent.com/raimilson/claude-guard/main/guard.py -o ~/.claude/hooks/guard.py && chmod +x ~/.claude/hooks/guard.py
+```
 
-## How it works
+```bash
+python3 - <<'EOF'
+import json, pathlib
+p = pathlib.Path.home()/".claude/settings.json"
+cfg = json.loads(p.read_text()) if p.exists() else {}
+cfg.setdefault("hooks", {}).setdefault("PreToolUse", []).append(
+    {"matcher": "Bash", "hooks": [{"type": "command", "command": "~/.claude/hooks/guard.py"}]})
+p.write_text(json.dumps(cfg, indent=2))
+EOF
+```
 
-**To post a bounty**
-1. Open a GitHub issue with a clear description and acceptance criteria
-2. Comment `/opire create $XXX` in the issue to set the reward
-3. Share the link — contributors will find it
+## Blocked patterns
 
-**To claim a bounty**
-1. Browse the open issues below
-2. Comment `/opire try` in the issue you want to work on
-3. Submit a PR — payment is automatic on merge ✅
+| Pattern | Why |
+|---|---|
+| `rm -rf` | recursive force delete, no recovery |
+| `git push --force` | plain force overwrites teammates' commits (`--force-with-lease` is allowed) |
+| `DROP TABLE` | drops data |
+| `TRUNCATE` | fast irreversible delete |
+| `DELETE FROM` without `WHERE` | wipes every row |
 
----
+## Behaviour
 
-## Active Bounties
+- Reads the hook JSON on stdin, inspects `tool_input.command`.
+- On match: appends one JSON line to `~/.claude/hooks/blocked.log`
+  (`ts`, `pattern`, `command`, `cwd`) and exits `2` — exit code 2 blocks the
+  tool call and returns the message to Claude.
+- No match: exits `0`, untouched flow.
+- Bad/missing input: exits `0` (never breaks a session).
 
-| # | Task | Amount | Status |
-|---|------|--------|--------|
-| [#1](../../issues/1) | SKILL: Generate a CHANGELOG from git history | $50 | 🟢 Open |
-| [#2](../../issues/2) | TEMPLATE: CLAUDE.md for a Next.js + SQLite project | $75 | 🟢 Open |
-| [#3](../../issues/3) | HOOK: Block destructive bash commands in Claude Code | $100 | 🟢 Open |
-| [#4](../../issues/4) | AGENT: PR reviewer with structured Markdown output | $150 | 🟢 Open |
-| [#5](../../issues/5) | WORKFLOW: n8n + Claude API — automated weekly dev summary | $200 | 🟢 Open |
+## Test
 
----
+```bash
+echo '{"tool_input":{"command":"rm -rf build"}}' | ./guard.py; echo $?   # 2 + message
+echo '{"tool_input":{"command":"rm -r build"}}'   | ./guard.py; echo $?   # 0
+```
 
-## Rules
+## Uninstall
 
-- Tasks must be related to Claude Code or AI tooling
-- Every issue must have clear acceptance criteria before a bounty is activated
-- Payment is handled by [Opire](https://opire.dev) (Stripe)
-- Quality over speed — a solid PR beats a fast one
-
----
-
-## Community
-
-- 🐦 X: [@ClaudeBounty](https://x.com/ClaudeBounty)
-- 📧 Contact: claudebounty@gmail.com
-
----
-
-*Started by the Claude builder community · March 2026 · MIT License*
+Remove the `PreToolUse` entry from `~/.claude/settings.json` and delete `~/.claude/hooks/guard.py`.
