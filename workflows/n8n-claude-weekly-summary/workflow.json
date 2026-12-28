@@ -1,0 +1,102 @@
+{
+  "name": "Claude Weekly Dev Summary",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1" }] }
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Every Monday 9am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://api.github.com/repos/OWNER/REPO/commits",
+        "sendQuery": true,
+        "queryParameters": { "parameters": [
+          { "name": "since", "value": "={{ new Date(Date.now() - 7*24*3600*1000).toISOString() }}" },
+          { "name": "per_page", "value": "100" }
+        ]},
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "Authorization", "value": "Bearer YOUR_GITHUB_TOKEN" },
+          { "name": "Accept", "value": "application/vnd.github+json" }
+        ]},
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Get Last Week Commits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const commits = $input.first().json;\nconst list = Array.isArray(commits) ? commits : [];\nconst lines = list.map(c => `- ${c.commit.message.split('\\n')[0]} (${c.commit.author.name}, ${c.sha.slice(0,7)})`);\nreturn [{ json: { count: list.length, commitList: lines.join('\\n') || '(no commits this week)' } }];"
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Format Commits",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "YOUR_ANTHROPIC_API_KEY" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ]},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 1024, system: 'You write a concise weekly dev summary for a team Slack channel. Use Slack mrkdwn. Structure: *Highlights* (max 5 bullets, group related commits, plain language), *By the numbers* (commit count, contributors), *Watch-outs* (breaking changes, reverts, TODO/FIXME commits; omit if none). Never invent work that is not in the commit list.', messages: [{ role: 'user', content: 'Summarize this week of development (' + $json.count + ' commits):\\n\\n' + $json.commitList }] }) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "Summarize With Claude",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $input.first().json.content.filter(b => b.type === 'text').map(b => b.text).join('\\n');\nreturn [{ json: { text: `:memo: *Weekly Dev Summary*\\n\\n${text}` } }];"
+      },
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Format Slack Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text }) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Post To Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 300]
+    }
+  ],
+  "connections": {
+    "Every Monday 9am": { "main": [[{ "node": "Get Last Week Commits", "type": "main", "index": 0 }]] },
+    "Get Last Week Commits": { "main": [[{ "node": "Format Commits", "type": "main", "index": 0 }]] },
+    "Format Commits": { "main": [[{ "node": "Summarize With Claude", "type": "main", "index": 0 }]] },
+    "Summarize With Claude": { "main": [[{ "node": "Format Slack Message", "type": "main", "index": 0 }]] },
+    "Format Slack Message": { "main": [[{ "node": "Post To Slack", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Kolkata" },
+  "pinData": {},
+  "meta": { "templateCredsSetupCompleted": false }
+}
