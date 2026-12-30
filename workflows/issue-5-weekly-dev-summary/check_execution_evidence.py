@@ -55,7 +55,9 @@ def check(execution, workflow):
     message = runs["Prepare Discord Message"][-1].get("data", {}).get("main", [])
     texts = [item.get("json", {}).get("message", "") for branch in message if branch
              for item in branch]
-    if not texts or any(not text.strip() or len(text) > 1900 for text in texts):
+    # Match JavaScript string.length and reject any unpaired surrogate.
+    if not texts or any(not text.strip() or len(text.encode("utf-16-le")) // 2 > 1900
+                        for text in texts):
         raise ValueError("Discord message is missing or exceeds the delivery boundary")
     return "execution structure matches; owner must attest authenticity and Discord receipt"
 

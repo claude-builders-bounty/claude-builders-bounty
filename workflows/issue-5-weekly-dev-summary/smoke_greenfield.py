@@ -105,8 +105,14 @@ def main() -> None:
                     "html_url": "https://example.invalid/commit/abc1234",
                 }
             ],
-            "Get Closed Issues": [],
-            "Get Closed Pulls": [],
+            "Get Closed Issues": [
+                {"number": 42, "title": "Document first deploy", "user": {"login": "Ari"},
+                 "closed_at": "2026-08-17T14:00:00Z"}
+            ],
+            "Get Closed Pulls": [
+                {"number": 77, "title": "Support images", "user": {"login": "Jo"},
+                 "merged_at": "2026-08-17T13:00:00Z"}
+            ],
         }
     )
     require(runtime["ok"] is True, "prompt builder failed below the pagination cap")
@@ -117,6 +123,19 @@ def main() -> None:
     require(
         runtime_prompt.index(boundary) < runtime_prompt.index(malicious_instruction),
         "untrusted repository content appears before the safety instruction",
+    )
+    instructions, activity_json = runtime_prompt.rsplit("\n\n", 1)
+    activity = json.loads(activity_json)
+    require(activity["mergedPulls"][0]["author"] == "Jo", "PR author was lost")
+    require(activity["closedIssues"][0]["author"] == "Ari", "issue author was lost")
+    require(
+        "Never infer who merged a PR or closed an issue" in instructions,
+        "prompt does not distinguish authorship from merging or closing",
+    )
+    require(
+        "Preserve the scope of titles" in instructions
+        and "only when explicitly supported" in instructions,
+        "prompt risks inventing feature scope or unsupported next steps",
     )
 
     capped = run_prompt_builder(

@@ -71,6 +71,19 @@ class EvidenceTests(unittest.TestCase):
         self.execution["data"]["resultData"]["runData"]["Prepare Discord Message"][0]["data"]["main"][0][0]["json"]["message"] = "x" * 1901
         self.reject()
 
+    def test_delivery_counts_utf16_units_like_n8n(self):
+        delivery = self.execution["data"]["resultData"]["runData"]["Prepare Discord Message"]
+        item = delivery[0]["data"]["main"][0][0]["json"]
+        item["message"] = "🚀" * 950
+        self.assertIn("owner must attest", check(self.execution, self.workflow))
+        item["message"] += "x"
+        self.reject()
+
+    def test_delivery_rejects_unpaired_surrogate(self):
+        delivery = self.execution["data"]["resultData"]["runData"]["Prepare Discord Message"]
+        delivery[0]["data"]["main"][0][0]["json"]["message"] = "partial \ud83d"
+        self.reject()
+
 
 if __name__ == "__main__":
     unittest.main()

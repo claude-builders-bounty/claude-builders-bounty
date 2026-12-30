@@ -31,3 +31,15 @@ test('retains the Discord size boundary and truncation disclosure', () => {
   assert.equal(message.length, 1900);
   assert.ok(message.endsWith('_Trimmed to fit Discord._'));
 });
+
+test('truncates only between complete Unicode code points', () => {
+  const render = text => deliver({ content: [{ type: 'text', text }] });
+  const header = render('a').slice(0, -1);
+  const suffix = '\n\n_Trimmed to fit Discord._';
+  const budget = 1900 - header.length - suffix.length;
+  const tail = '🚀' + 'x'.repeat(50);
+  const fits = 'x'.repeat(budget - 2);
+  const splits = 'x'.repeat(budget - 1);
+  assert.equal(render(fits + tail), header + fits + '🚀' + suffix);
+  assert.equal(render(splits + tail), header + splits + suffix);
+});

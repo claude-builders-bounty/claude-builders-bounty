@@ -29,7 +29,9 @@ Run the deterministic transformation and delivery-boundary smoke test with:
 python workflows/issue-5-weekly-dev-summary/smoke_greenfield.py
 ```
 
-It verifies representative commit, issue, and merged-PR data; EN/FR configuration; prompt construction; bounded paginated fetches; fail-loud retry guards; quiet-week placeholder filtering; the frozen inclusive reporting window for closed issues and merged PRs; and the 1,900-character Discord delivery boundary without external credentials.
+It verifies representative commit, issue, and merged-PR data, EN/FR configuration, bounded paginated fetches, retry guards, quiet-week placeholder filtering and the reporting window for closed issues and merged PRs. It checks that the prompt distinguishes authorship from merging or closing and limits claims to the activity provided. Only a live run can show how Claude follows those instructions.
+
+The delivery tests exercise the exported transformation at the 1,900 UTF-16 code unit limit, including an emoji that crosses the cut. The evidence checker uses the same limit and rejects unpaired surrogates.
 
 GitHub Actions runs both checks on every relevant push and pull request.
 
@@ -98,7 +100,7 @@ output. It is not a credential-dependent successful-execution screenshot.
 
 See [OWNER-SANDBOX.md](OWNER-SANDBOX.md) for a repeatable owner-managed live
 acceptance run and optional owner-local execution structure checker. The checker
-does not establish authenticity or actual delivery. Its eight synthetic unit
+does not establish authenticity or actual delivery. Its synthetic unit
 tests are not successful-execution evidence. Live acceptance remains pending.
 
 The workflow needs real `ANTHROPIC_API_KEY` and `WEEKLY_SUMMARY_DISCORD_WEBHOOK_URL` values to produce a live n8n execution screenshot. I did not fabricate that artifact from this environment.
