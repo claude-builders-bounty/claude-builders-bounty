@@ -43,6 +43,23 @@ You're in the right place.
 
 ---
 
+## Generate a changelog
+
+1. Copy `changelog.sh` to a full Git checkout with tags, Bash, Git 2.15+ and awk.
+2. In the checkout run `bash changelog.sh`.
+3. Review `CHANGELOG.md` before committing it.
+
+The script groups non-merge commits since the nearest reachable tag into Added, Fixed, Changed and Removed. Without a reachable tag it reads all history up to HEAD. It recognizes conventional prefixes and common English verbs, falls back to Changed and omits empty sections. Review the groups for ambiguous commit subjects.
+
+Rerunning replaces just the generated block. To opt in with an existing changelog, insert the following two lines where the Unreleased section should go. The script leaves unmarked files alone. Before tagging, move notes you wish to retain outside the markers and give them a release heading.
+
+```markdown
+<!-- changelog:start -->
+<!-- changelog:end -->
+```
+
+Run `bash tests/changelog.sh` for the local tests. The [Flask example](examples/flask.md) shows the 57 non-merge commits from tag `3.1.3` to [49943b5a](https://github.com/pallets/flask/commit/49943b5a94413a530761350f04e896f76e8d620e). It was generated with eight-character commit abbreviations.
+
 ## Community
 
 - 🐦 X: [@ClaudeBounty](https://x.com/ClaudeBounty)
