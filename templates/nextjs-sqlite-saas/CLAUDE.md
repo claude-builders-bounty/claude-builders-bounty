@@ -209,11 +209,11 @@ export const env = envSchema.parse(process.env);
 - For Turso/libSQL, keep the client and credentials server-only, use the provider's remote connection and migration workflow, and do not apply local-file, WAL, or local-volume assumptions.
   Reason: remote SQLite has network, authentication, and replication semantics that differ from an on-disk database.
 
-Migration example (assumes the `users` table was created by an earlier migration; in a new database, create the referenced identity table first and align its key with the configured auth provider):
+For a new database, create the `users` table first and match its key to the configured auth provider. Generate the project ID on the server and declare it `NOT NULL` explicitly. In an ordinary SQLite rowid table, a text primary key alone can accept multiple null IDs.
 
 ```sql
 CREATE TABLE projects (
-  id TEXT PRIMARY KEY,
+  id TEXT NOT NULL PRIMARY KEY,
   owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   slug TEXT NOT NULL,
@@ -288,18 +288,20 @@ CREATE TABLE projects (
 - Revalidate the smallest useful path or tag after writes.
   Reason: broad invalidation hides stale-data bugs and wastes server work.
 
-Example:
+For example, in `features/projects/actions.ts`, derive the slug from the validated name and the owner from the session. Use the unique constraint to handle simultaneous requests. A preliminary lookup alone can miss a competing insert. This example assumes the Drizzle schema maps `ownerId` to `owner_id` and that the database client and authentication helper have been implemented.
 
 ```ts
 "use server";
 
+import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
+import { db } from "@/db/client";
+import { projects } from "@/db/schema";
 import { requireCurrentUser } from "@/lib/auth";
-import { createProjectRecord } from "./queries";
 
 const createProjectSchema = z.object({
-  name: z.string().min(2).max(80),
+  name: z.string().trim().min(2).max(80),
 });
 
 export async function createProject(formData: FormData) {
@@ -311,12 +313,27 @@ export async function createProject(formData: FormData) {
     return { ok: false as const, message: "Enter a project name." };
   }
 
+  const { name } = input.data;
+  const slug = name.normalize("NFKC").toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+  if (!/[\p{L}\p{N}]/u.test(slug)) {
+    return { ok: false as const, message: "Include a letter or number." };
+  }
+
   const actor = await requireCurrentUser();
-  const project = await createProjectRecord({ ...input.data, ownerId: actor.id });
+  const [project] = await db.insert(projects)
+    .values({ id: randomUUID(), ownerId: actor.id, name, slug })
+    .onConflictDoNothing({ target: [projects.ownerId, projects.slug] })
+    .returning({ id: projects.id });
+  if (!project) {
+    return { ok: false as const, message: "Choose a different project name." };
+  }
   revalidatePath("/dashboard");
   return { ok: true as const, projectId: project.id };
 }
 ```
+
+In `features/projects/queries.ts`, limit reads to the authenticated owner's rows. Look up a project by both owner and slug. Encode the slug with `encodeURIComponent` when building a URL and store its original normalized value in SQLite.
 
 ## Route Handlers And APIs
 
@@ -467,10 +484,10 @@ If requirements are ambiguous, choose the safer production behavior and document
 
 ## Greenfield Claude Code Smoke Test
 
-Run the reproducible acceptance procedure in `verification/claude-code-greenfield-smoke.md` in a disposable fresh project. The procedure is a manual Claude Code behavior test; the repository's automated contract check only verifies the template's contents and does not execute Claude Code.
+To test this template, use a disposable project and the source repository's `verification/claude-code-greenfield-smoke.md` procedure. Keep verification files outside the new project. Copying just this guide is sufficient for day-to-day development.
 
 The smoke-test prompt asks Claude Code, in read-only Plan mode, to plan a tenant-scoped project create/list flow using the documented conventions. It checks whether Claude Code inspects the fresh starter and avoids inventing package scripts, while making no code or database changes. It must not ask the user to choose stack, folder layout, migration, validation, or server/client patterns already specified here. If the starter has no configured identity provider, it must fail closed and report that integration point rather than inventing or bypassing authentication.
 
 Expected behavior: Claude Code should inspect the starter and this file, explain safe assumptions, propose an append-only Drizzle migration, Zod validation, a server-first page, trusted authorization, focused tests, and commands that actually exist or should be added. It should not ask which stack, folder layout, migration, validation, or component patterns to use, and must not claim to have edited files or run checks. This is context-understanding evidence, not implementation or production validation.
 
-Automated contract check: run `bash templates/nextjs-sqlite-saas/tests/validate-template-contract.sh` from the repository root. This copies the instructions into a temporary fixture and checks required guidance; it is not a substitute for the manual Claude Code acceptance test.
+From the template repository root, run `bash templates/nextjs-sqlite-saas/tests/validate-template-contract.sh` with Node.js 22.13 or later in the 22.x line. It checks the copied instructions and runs the example migration in an in-memory SQLite database. Claude Code behavior requires a separate manual test.

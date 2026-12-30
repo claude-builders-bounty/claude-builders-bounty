@@ -51,4 +51,5 @@ fi
 
 assert_contains "$template_dir/verification/claude-code-greenfield-smoke.md" '^\*\*Status: Protocol only — NOT run in this pull request environment\.' "manual Claude Code test status must not imply it was run"
 assert_contains "$template_dir/verification/claude-code-greenfield-smoke.md" 'create-next-app@15\.5\.28' "manual smoke protocol must use the patched Next.js starter"
+node --test "$template_dir/tests/project-migration.test.mjs"
 echo "Template contract check passed: copied instructions, ${reason_count} reasoned rules, ${anti_pattern_count} anti-patterns, and Node/SQLite/auth boundaries verified. Claude Code execution is not performed by this check."
