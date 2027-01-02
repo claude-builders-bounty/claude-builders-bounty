@@ -51,3 +51,5 @@ You're in the right place.
 ---
 
 *Started by the Claude builder community · March 2026 · MIT License*
+
+[Issue #1 changelog generator — setup and sample output](bounty-changelog/README.md)
